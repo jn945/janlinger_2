@@ -1,0 +1,34 @@
+services:
+  bb-sigma-trader:
+    build: .
+    container_name: bb-sigma-trader
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Seoul
+      - LOG_PATH=/app/data/bb_sigma_tracker.log
+      - DB_PATH=/app/data/bb_tasks.db
+      - HISTORY_JSON_PATH=/app/data/bb_tasks_history.json
+    volumes:
+      - ./data:/app/data
+
+  log-viewer:
+    build:
+      context: .
+      dockerfile: Dockerfile.viewer
+    container_name: bb-log-viewer
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "18085:18085"
+    environment:
+      - TZ=Asia/Seoul
+      - LOG_PATH=/app/data/bb_sigma_tracker.log
+      - DB_PATH=/app/data/bb_tasks.db
+      - LOG_VIEWER_USER=${LOG_VIEWER_USER:-admin}
+      - LOG_VIEWER_PASS=${LOG_VIEWER_PASS}
+    volumes:
+      - ./log_viewer.py:/app/log_viewer.py:ro
+      - ./data:/app/data:ro
