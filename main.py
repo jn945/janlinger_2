@@ -3,7 +3,6 @@ import hashlib
 import json
 import logging
 import os
-import sqlite3
 import time
 import uuid
 from datetime import datetime, timezone
@@ -28,6 +27,8 @@ from config import (
     UPBIT_WS_URL,
     logger,
 )
+from data.sqlite_crud import TaskStore
+
 load_dotenv()
 
 # ================= 설정 영역 =================
@@ -104,132 +105,6 @@ def make_upbit_headers(query_params: dict | None = None) -> dict:
     if isinstance(token, bytes):
         token = token.decode("utf-8")
     return {"Authorization": f"Bearer {token}"}
-
-
-# ---------------- DB & JSON 영속화 ----------------
-class TaskStore:
-    def __init__(self, db_path: str, json_path: str):
-        self.db_path = db_path
-        self.json_path = json_path
-        self.lock = asyncio.Lock()
-        self._init_db()
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    def _init_db(self):
-        with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS tasks (
-                    task_id TEXT PRIMARY KEY,
-                    market TEXT NOT NULL,
-                    status TEXT NOT NULL,            -- ACTIVE, INSUFFICIENT_BALANCE, CLOSED, CANCELLED
-                    is_active INTEGER NOT NULL,      -- 1 or 0
-                    order_sigma REAL NOT NULL,       -- 주문 생성 시점의 볼린저 시그마
-                    buy_sigma REAL,                  -- 매수 주문 시점 시그마
-                    sell_sigma REAL,                 -- 매도 주문 시점 시그마
-                    buy_order_uuid TEXT,
-                    target_buy_price REAL,
-                    buy_price REAL,
-                    buy_qty REAL,
-                    buy_amount REAL,
-                    bought_at TEXT,
-                    sell_order_uuid TEXT,
-                    target_sell_price REAL,
-                    sell_price REAL,
-                    sold_at TEXT,
-                    pnl_krw REAL,
-                    pnl_pct REAL,
-                    outcome TEXT,                    -- PROFIT, LOSS, INSUFFICIENT_BALANCE
-                    note TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS order_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    task_id TEXT NOT NULL,
-                    market TEXT NOT NULL,
-                    side TEXT NOT NULL,              -- bid / ask
-                    order_uuid TEXT,
-                    order_sigma REAL NOT NULL,
-                    price REAL,
-                    volume REAL,
-                    state TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.commit()
-
-    def _export_json_locked(self, conn: sqlite3.Connection):
-        task_rows = [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY created_at DESC")]
-        order_rows = [dict(r) for r in conn.execute("SELECT * FROM order_events ORDER BY id DESC")]
-        payload = {
-            "exported_at": datetime.now(timezone.utc).isoformat(),
-            "tasks": task_rows,
-            "order_events": order_rows,
-        }
-        tmp_path = f"{self.json_path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, self.json_path)
-
-    async def create_task(self, record: dict):
-        async with self.lock:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            record.setdefault("created_at", now_iso)
-            record["updated_at"] = now_iso
-            cols = ", ".join(record.keys())
-            placeholders = ", ".join(["?"] * len(record))
-            with self._connect() as conn:
-                conn.execute(f"INSERT INTO tasks ({cols}) VALUES ({placeholders})", list(record.values()))
-                self._export_json_locked(conn)
-                conn.commit()
-
-    async def update_task(self, task_id: str, updates: dict):
-        async with self.lock:
-            updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-            assignments = ", ".join([f"{k} = ?" for k in updates.keys()])
-            values = list(updates.values()) + [task_id]
-            with self._connect() as conn:
-                conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id = ?", values)
-                self._export_json_locked(conn)
-                conn.commit()
-
-    async def log_order_event(self, task_id: str, market: str, side: str, order_uuid: str | None, order_sigma: float, price: float | None, volume: float | None, state: str):
-        async with self.lock:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO order_events (task_id, market, side, order_uuid, order_sigma, price, volume, state, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (task_id, market, side, order_uuid, order_sigma, price, volume, state, now_iso),
-                )
-                self._export_json_locked(conn)
-                conn.commit()
-
-    async def get_lowest_active_buy_task(self, market: str) -> dict | None:
-        async with self.lock:
-            with self._connect() as conn:
-                row = conn.execute(
-                    """
-                    SELECT * FROM tasks
-                    WHERE market = ? AND status = 'ACTIVE' AND is_active = 1 AND buy_price IS NOT NULL
-                    ORDER BY buy_price ASC, created_at ASC
-                    LIMIT 1
-                    """,
-                    (market,),
-                ).fetchone()
-                return dict(row) if row else None
 
 
 # ---------------- 외부 API 호출 ----------------

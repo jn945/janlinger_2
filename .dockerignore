@@ -2,3 +2,15 @@
 
 __pycache__/
 .venv/
+
+# 로컬 DB 및 런타임 산출물(이미지 포함 방지)
+*.db
+*.db-wal
+*.db-shm
+*.json
+
+# 환경변수 및 Git 메타데이터
+.env
+.env.*
+.git/
+.gitignore

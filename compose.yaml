@@ -27,8 +27,9 @@ services:
       - TZ=Asia/Seoul
       - LOG_PATH=/app/data/bb_sigma_tracker.log
       - DB_PATH=/app/data/bb_tasks.db
+      - HISTORY_JSON_PATH=/app/data/bb_tasks_history.json
       - LOG_VIEWER_USER=${LOG_VIEWER_USER:-admin}
       - LOG_VIEWER_PASS=${LOG_VIEWER_PASS}
     volumes:
       - ./log_viewer.py:/app/log_viewer.py:ro
-      - ./data:/app/data:ro
+      - ./data:/app/data

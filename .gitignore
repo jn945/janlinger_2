@@ -4,4 +4,10 @@
 __pycache__/
 .venv/
 
-data/
+*.db
+*.db-wal
+*.db-shm
+*.json
+.env
+.env.*
+.git/
