@@ -2,18 +2,42 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 from collections import deque
+from pathlib import Path
+from typing import Any
+
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel
+
+# 프로젝트 루트를 sys.path에 추가해 data/sqlite_crud.py import 지원
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from data.sqlite_crud import TaskStore  # noqa: E402
 
 app = FastAPI(title="SigmaTrader Dashboard")
 security = HTTPBasic()
 
-LOG_PATH = os.getenv("LOG_PATH", "/app/data/bb_sigma_tracker.log")
-DB_PATH = os.getenv("DB_PATH", "/app/data/bb_tasks.db")
+DATA_DIR = Path(os.getenv("DATA_DIR", str(PROJECT_ROOT / "data")))
+LOG_PATH = os.getenv("LOG_PATH", str(DATA_DIR / "bb_sigma_tracker.log"))
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "bb_tasks.db"))
+HISTORY_JSON_PATH = os.getenv("HISTORY_JSON_PATH", str(DATA_DIR / "bb_tasks_history.json"))
 VIEWER_USER = os.getenv("LOG_VIEWER_USER", "admin")
 VIEWER_PASS = os.getenv("LOG_VIEWER_PASS", "")
+
+store = TaskStore(DB_PATH, HISTORY_JSON_PATH, timeout=15.0)
+
+class TaskUpdateRequest(BaseModel):
+    status: str | None = None
+    is_active: int | None = None
+    note: str | None = None
+    pnl_krw: float | None = None
+    pnl_pct: float | None = None
+    outcome: str | None = None
 
 
 def check_auth(credentials: HTTPBasicCredentials = Depends(security)):
@@ -35,8 +59,9 @@ def query_db(sql: str, params: tuple = ()) -> list[dict]:
         return []
     # 읽기 전용 모드로 연결하여 트레이더 봇의 쓰기 락 방해 최소화
     uri = f"file:{DB_PATH}?mode=ro"
-    with sqlite3.connect(uri, uri=True, timeout=3.0) as conn:
+    with sqlite3.connect(uri, uri=True, timeout=5.0) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
         rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
@@ -75,13 +100,11 @@ def api_status(_: bool = Depends(check_auth)):
     tasks = query_db("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 200")
     events = query_db("SELECT * FROM order_events ORDER BY id DESC LIMIT 30")
 
-    # 활성 & 대기중 TASK: 생성시각(created_at) 최신순(내림차순)
     active_tasks = sorted(
         [t for t in tasks if t["status"] in ("ACTIVE", "PENDING_BUY")],
         key=lambda t: (t.get("created_at") or "", t.get("task_id") or ""),
         reverse=True,
     )
-    # 청산 완료 내역: 청산시각(sold_at) 최신순(내림차순)
     closed_tasks = sorted(
         [t for t in tasks if t["status"] == "CLOSED"],
         key=lambda t: (
@@ -118,6 +141,56 @@ def api_status(_: bool = Depends(check_auth)):
         "recent_events": events,
         "recent_logs": recent_logs,
     }
+
+
+@app.get("/api/tasks/{task_id}", response_class=JSONResponse)
+def api_get_task(task_id: str, _: bool = Depends(check_auth)):
+    task = store.get_task_sync(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    events = store.get_order_events_sync(task_id)
+    return {"task": task, "events": events}
+
+
+@app.patch("/api/tasks/{task_id}", response_class=JSONResponse)
+def api_update_task(task_id: str, req: TaskUpdateRequest, _: bool = Depends(check_auth)):
+    existing = store.get_task_sync(task_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    updates: dict[str, Any] = {}
+    if req.status is not None:
+        updates["status"] = req.status
+        if req.status in ("CLOSED", "CANCELLED", "INSUFFICIENT_BALANCE") and req.is_active is None:
+            updates["is_active"] = 0
+        elif req.status == "ACTIVE" and req.is_active is None:
+            updates["is_active"] = 1
+    if req.is_active is not None:
+        updates["is_active"] = int(req.is_active)
+    if req.note is not None:
+        updates["note"] = req.note
+    if req.pnl_krw is not None:
+        updates["pnl_krw"] = float(req.pnl_krw)
+    if req.pnl_pct is not None:
+        updates["pnl_pct"] = float(req.pnl_pct)
+    if req.outcome is not None:
+        updates["outcome"] = req.outcome
+
+    updated = store.update_task_sync(task_id, updates)
+    return {"updated": updated, "task": store.get_task_sync(task_id)}
+
+
+@app.delete("/api/tasks/{task_id}", response_class=JSONResponse)
+def api_delete_task(
+    task_id: str,
+    force: bool = Query(default=False),
+    delete_events: bool = Query(default=True),
+    _: bool = Depends(check_auth),
+):
+    result = store.delete_task_sync(task_id=task_id, delete_events=delete_events, force=force)
+    if not result["deleted"] and result["reason"] == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail="Task not found")
+    return result
 
 
 @app.get("/12345", response_class=PlainTextResponse)
@@ -168,9 +241,21 @@ def dashboard(_: bool = Depends(check_auth)):
   .pill-ACTIVE { background: #22c55e22; color: var(--green); }
   .pill-PENDING_BUY { background: #f59e0b22; color: var(--amber); }
   .pill-CLOSED { background: #38bdf822; color: var(--blue); }
+  .pill-CANCELLED { background: #64748b33; color: #cbd5e1; }
   .pill-INSUFFICIENT_BALANCE { background: #ef444422; color: var(--red); }
   pre { background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 0.78rem; line-height: 1.45; max-height: 320px; overflow-y: auto; margin: 0; color: #cbd5e1; }
-  .section-title { font-size: 0.95rem; font-weight: 700; margin: 0 0 10px 0; display: flex; justify-content: space-between; }
+  .section-title { font-size: 0.95rem; font-weight: 700; margin: 0 0 10px 0; display: flex; justify-content: space-between; align-items: center; }
+  .crud-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
+  input, select, button {
+    background: #0f172a; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 10px; font-size: 0.84rem;
+  }
+  input[type="text"] { min-width: 260px; flex: 1; }
+  button { cursor: pointer; font-weight: 600; }
+  button:hover { border-color: var(--blue); }
+  .btn-primary { background: #0284c7; border-color: #0284c7; color: #fff; }
+  .btn-danger { background: #991b1b; border-color: #dc2626; color: #fff; }
+  .task-link { cursor: pointer; text-decoration: underline; text-decoration-style: dotted; }
 </style>
 </head>
 <body>
@@ -204,7 +289,7 @@ def dashboard(_: bool = Depends(check_auth)):
   <div class="grid-2" id="marketCards"></div>
 
   <div class="card" style="margin-bottom: 16px;">
-    <div class="section-title"><span>🟢 활성 & 대기 중 Task (매도 감시 대상 · 생성시각 최신순)</span></div>
+    <div class="section-title"><span>🟢 활성 & 대기 중 Task (매도 감시 대상 · 생성시각 최신순 · ID 클릭 시 관리창에 입력)</span></div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -231,6 +316,27 @@ def dashboard(_: bool = Depends(check_auth)):
         <tbody id="closedBody"></tbody>
       </table>
     </div>
+  </div>
+
+  <div class="card" style="margin-bottom: 16px;">
+    <div class="section-title"><span>🛠️ Task ID 관리 (조회 · 상태/메모 수정 · 삭제)</span></div>
+    <div class="crud-row">
+      <input type="text" id="crudTaskId" placeholder="task_id 입력 (예: tsk_KRW-ETH_20261201_...)" />
+      <button class="btn-primary" onclick="loadTaskDetail()">조회</button>
+      <select id="crudStatus">
+        <option value="">상태 유지</option>
+        <option value="ACTIVE">ACTIVE</option>
+        <option value="PENDING_BUY">PENDING_BUY</option>
+        <option value="CLOSED">CLOSED</option>
+        <option value="CANCELLED">CANCELLED</option>
+        <option value="INSUFFICIENT_BALANCE">INSUFFICIENT_BALANCE</option>
+      </select>
+      <input type="text" id="crudNote" placeholder="메모(note) 수정 내용" style="min-width: 180px;" />
+      <button onclick="updateTask()">수정 저장</button>
+      <label style="font-size:0.82rem; color:var(--muted);"><input type="checkbox" id="crudForce" /> 강제삭제(ACTIVE/PENDING)</label>
+      <button class="btn-danger" onclick="deleteTask()">삭제</button>
+    </div>
+    <pre id="crudResult" style="max-height: 220px;">Task ID를 입력하고 [조회]를 누르거나 표의 Task ID를 클릭하세요.</pre>
   </div>
 
   <div class="card" style="margin-bottom: 16px;">
@@ -288,6 +394,59 @@ const parseTs = (v) => {
   return Number.isNaN(t) ? 0 : t;
 };
 
+function selectTaskId(id) {
+  document.getElementById("crudTaskId").value = id;
+  loadTaskDetail();
+}
+
+async function loadTaskDetail() {
+  const id = document.getElementById("crudTaskId").value.trim();
+  const out = document.getElementById("crudResult");
+  if (!id) { out.textContent = "task_id를 입력하세요."; return; }
+  const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`);
+  const data = await res.json();
+  if (!res.ok) { out.textContent = JSON.stringify(data, null, 2); return; }
+  if (data.task && data.task.note != null) {
+    document.getElementById("crudNote").value = data.task.note;
+  }
+  out.textContent = JSON.stringify(data, null, 2);
+}
+
+async function updateTask() {
+  const id = document.getElementById("crudTaskId").value.trim();
+  const out = document.getElementById("crudResult");
+  if (!id) { out.textContent = "수정할 task_id를 입력하세요."; return; }
+  const payload = {};
+  const statusVal = document.getElementById("crudStatus").value;
+  const noteVal = document.getElementById("crudNote").value;
+  if (statusVal) payload.status = statusVal;
+  payload.note = noteVal;
+
+  const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  out.textContent = JSON.stringify(data, null, 2);
+  if (res.ok) refresh();
+}
+
+async function deleteTask() {
+  const id = document.getElementById("crudTaskId").value.trim();
+  const out = document.getElementById("crudResult");
+  if (!id) { out.textContent = "삭제할 task_id를 입력하세요."; return; }
+  const force = document.getElementById("crudForce").checked;
+  if (!confirm(`정말 [${id}] Task를 삭제하시겠습니까? (force=${force})`)) return;
+
+  const res = await fetch(`/api/tasks/${encodeURIComponent(id)}?force=${force}&delete_events=true`, {
+    method: "DELETE",
+  });
+  const data = await res.json();
+  out.textContent = JSON.stringify(data, null, 2);
+  if (res.ok) refresh();
+}
+
 async function refresh() {
   try {
     const res = await fetch("/api/status");
@@ -303,7 +462,6 @@ async function refresh() {
     document.getElementById("activeSummary").textContent = `${s.active_count}건 (${fmtNum(s.active_invested_krw)}원)`;
     document.getElementById("insuffCount").textContent = `${s.insufficient_count}건`;
 
-    // 마켓 카드 렌더링
     const mWrap = document.getElementById("marketCards");
     const markets = Object.values(data.markets);
     if (markets.length === 0) {
@@ -325,7 +483,6 @@ async function refresh() {
       }).join("");
     }
 
-    // 활성 & 대기중 Task: 생성시각(created_at) 최신순(내림차순)
     const activeTasks = [...(data.active_tasks || [])].sort((a, b) => {
       const diff = parseTs(b.created_at) - parseTs(a.created_at);
       return diff !== 0 ? diff : String(b.task_id || "").localeCompare(String(a.task_id || ""));
@@ -333,7 +490,7 @@ async function refresh() {
     const activeBody = document.getElementById("activeBody");
     activeBody.innerHTML = activeTasks.length ? activeTasks.map(t => `
       <tr>
-        <td><code>${t.task_id}</code></td>
+        <td><code class="task-link" onclick="selectTaskId('${t.task_id}')">${t.task_id}</code></td>
         <td><b>${t.market}</b></td>
         <td><span class="pill pill-${t.status}">${t.status}</span></td>
         <td><b>${fmtSigma(t.buy_sigma ?? t.order_sigma)}</b></td>
@@ -343,7 +500,6 @@ async function refresh() {
         <td>${fmtKst(t.created_at)}</td>
       </tr>`).join("") : `<tr><td colspan="8" style="color:var(--muted);">현재 활성 또는 매수 대기 중인 Task가 없습니다.</td></tr>`;
 
-    // 최근 청산 완료 내역: 청산시각(sold_at) 최신순(내림차순)
     const closedTasks = [...(data.closed_tasks || [])].sort((a, b) => {
       const diff = parseTs(b.sold_at || b.updated_at || b.created_at) - parseTs(a.sold_at || a.updated_at || a.created_at);
       return diff !== 0 ? diff : String(b.task_id || "").localeCompare(String(a.task_id || ""));
@@ -354,7 +510,7 @@ async function refresh() {
       const cls = pnl >= 0 ? "pos" : "neg";
       return `
         <tr>
-          <td><code>${t.task_id}</code></td>
+          <td><code class="task-link" onclick="selectTaskId('${t.task_id}')">${t.task_id}</code></td>
           <td><b>${t.market}</b></td>
           <td>${fmtSigma(t.buy_sigma)} → <b>${fmtSigma(t.sell_sigma)}</b></td>
           <td>${fmtNum(t.buy_price)} → <b>${fmtNum(t.sell_price)}원</b></td>
@@ -364,12 +520,11 @@ async function refresh() {
         </tr>`;
     }).join("") : `<tr><td colspan="7" style="color:var(--muted);">청산 완료된 거래 내역이 없습니다.</td></tr>`;
 
-    // 주문 이벤트
     const eventBody = document.getElementById("eventBody");
     eventBody.innerHTML = data.recent_events.length ? data.recent_events.map(e => `
       <tr>
         <td>${fmtKst(e.created_at)}</td>
-        <td><code>${e.task_id}</code></td>
+        <td><code class="task-link" onclick="selectTaskId('${e.task_id}')">${e.task_id}</code></td>
         <td><b>${e.market}</b></td>
         <td class="${e.side === 'bid' ? 'pos' : 'neg'}"><b>${e.side === 'bid' ? '매수(BID)' : '매도(ASK)'}</b></td>
         <td><b>${fmtSigma(e.order_sigma)}</b></td>
