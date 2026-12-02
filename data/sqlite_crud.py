@@ -256,6 +256,19 @@ class TaskStore:
                 return dict(row) if row else None
 
     # ---------------- 비동기 래퍼 (main.py 트레이딩 루프용) ----------------
+    async def has_pending_buy_task(self, market: str) -> bool:
+        async with self.lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM tasks
+                    WHERE market = ? AND status = 'PENDING_BUY'
+                    LIMIT 1
+                    """,
+                    (market,),
+                ).fetchone()
+                return row is not None
+
     async def get_task(self, task_id: str) -> dict[str, Any] | None:
         async with self.async_lock:
             return await asyncio.to_thread(self.get_task_sync, task_id)

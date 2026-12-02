@@ -67,6 +67,14 @@ async def fetch_past_19_closes(client: httpx.AsyncClient, market: str) -> list[f
     candles = resp.json()
     return [float(c["trade_price"]) for c in reversed(candles[1:20])]
 
+async def fetch_latest_20_candles(client: httpx.AsyncClient, market: str) -> list[dict]:
+    ''' 
+        매수 주문이 1분 안에 체결되지 않았을 때(t+1 시점) 최신 볼린저 밴드·시그마를 다시 계산
+    '''
+    url = f"{UPBIT_REST_URL}/v1/candles/minutes/{UNIT}"
+    resp = await client.get(url, params={"market": market, "count": 20}, timeout=5.0)
+    resp.raise_for_status()
+    return resp.json()
 
 async def get_krw_balance(client: httpx.AsyncClient) -> float:
     headers = make_upbit_headers()
@@ -120,3 +128,10 @@ def calc_avg_executed_price(order_data: dict, fallback_price: float) -> float:
     if order_data.get("price"):
         return float(order_data["price"])
     return fallback_price
+
+async def cancel_order(client: httpx.AsyncClient, order_uuid: str) -> dict:
+    params = {"uuid": order_uuid}
+    headers = make_upbit_headers(params)
+    resp = await client.delete(f"{UPBIT_REST_URL}/v1/order", params=params, headers=headers, timeout=5.0)
+    resp.raise_for_status()
+    return resp.json()
