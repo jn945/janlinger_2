@@ -491,8 +491,35 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
             return
 
         task_id = target_task["task_id"]
+        buy_price = float(target_task["buy_price"])
         sell_qty = float(target_task["buy_qty"])
         sell_price = max(target_sell_price, round_to_upbit_tick(price, side="ask"))
+
+        # 수수료(매수+매도 왕복) 반영 손익분기 단가 계산
+        raw_buy_cost = buy_price * sell_qty
+        actual_buy_amount = float(target_task.get("buy_amount") or raw_buy_cost)
+        if actual_buy_amount <= raw_buy_cost * 1.0001:
+            unit_buy_cost = buy_price * (1.0 + FEE_RATE)
+        else:
+            unit_buy_cost = actual_buy_amount / sell_qty
+        breakeven_price = unit_buy_cost / (1.0 - FEE_RATE)
+
+        # 매수가(및 왕복 수수료 보전가)보다 매도 +3σ 가격이 낮거나 같으면 Loss 방지를 위해 매도 스킵
+        if sell_price <= breakeven_price:
+            logger.info(
+                f"[매도 스킵-손실방지] task_id={task_id} | market={market} | sigma={sigma:+.2f}σ | "
+                f"매수가={buy_price:,.0f}원 (손익분기={breakeven_price:,.0f}원) >= 매도예상가={sell_price:,.0f}원"
+            )
+            msg = (
+                f"🛡️ <b>[{market}] 상단 돌파 매도 스킵 (손실 방지)</b>\n"
+                f"• Task ID: <code>{task_id}</code>\n"
+                f"• 현재 시그마: <b>{sigma:+.2f}σ</b>\n"
+                f"• 보유 매수가: <b>{buy_price:,.0f}원</b> (수수료포함 손익분기 {breakeven_price:,.0f}원)\n"
+                f"• 매도 예상가(+3σ): <b>{sell_price:,.0f}원</b>\n"
+                f"• 사유: 매도 시 손실 발생 구간이므로 <code>ACTIVE</code> 상태 유지"
+            )
+            await send_telegram(client, msg)
+            return
 
         order_res = await place_limit_order(client, market, "ask", sell_price, sell_qty)
         order_uuid = order_res.get("uuid")
@@ -510,13 +537,13 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
 
         logger.info(
             f"[매도 주문] task_id={task_id} | market={market} | order_sigma={sigma:+.2f}σ | "
-            f"매수가={float(target_task['buy_price']):,.0f}원 -> 매도호가={sell_price:,.0f}원 | uuid={order_uuid}"
+            f"매수가={buy_price:,.0f}원 -> 매도호가={sell_price:,.0f}원 | uuid={order_uuid}"
         )
         msg = (
             f"🔥 <b>[{market}] 상단 돌파 매도 주문 (최저 매수가 Task)</b>\n"
             f"• Task ID: <code>{task_id}</code>\n"
             f"• 주문 시그마: <b>{sigma:+.2f}σ</b> (기준 {target_sigma:.1f}σ)\n"
-            f"• 매수가 / 매도호가: {float(target_task['buy_price']):,.0f}원 → <b>{sell_price:,.0f}원</b>\n"
+            f"• 매수가 / 매도호가: {buy_price:,.0f}원 → <b>{sell_price:,.0f}원</b>\n"
             f"• 수량: {sell_qty:.6f} | UUID: <code>{order_uuid}</code>"
         )
         await send_telegram(client, msg)
