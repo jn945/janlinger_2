@@ -1,28 +1,32 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
 
   let data: any = $state(null);
   let lastSync = $state('동기화 중...');
+
   let crudTaskId = $state('');
   let crudStatus = $state('');
   let crudNote = $state('');
   let crudForce = $state(false);
   let crudResult = $state('Task ID를 입력하고 [조회]를 누르거나 표의 Task ID를 클릭하세요.');
+
+  let logBoxEl: HTMLPreElement | null = $state(null);
   let timer: ReturnType<typeof setInterval> | null = null;
 
   const fmtNum = (v: unknown) =>
-    v == null || v === '' ? '-' : Number(v).toLocaleString('ko-KR');
+    v == null ? '-' : Number(v).toLocaleString('ko-KR');
 
   const fmtSigma = (v: unknown) =>
-    v == null || v === '' ? '-' : `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}σ`;
+    v == null ? '-' : `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}σ`;
 
   const fmtKst = (v: unknown) => {
     if (!v) return '-';
     const s = String(v).trim();
     const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(s);
-    const d = new Date(hasTz ? s : `${s.replace(' ', 'T')}Z`);
+    const iso = hasTz ? s : `${s.replace(' ', 'T')}Z`;
+    const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return s.slice(0, 19).replace('T', ' ');
-    return new Intl.DateTimeFormat('sv-SE', {
+    const parts = new Intl.DateTimeFormat('sv-SE', {
       timeZone: 'Asia/Seoul',
       year: 'numeric',
       month: '2-digit',
@@ -31,19 +35,60 @@
       minute: '2-digit',
       second: '2-digit',
       hour12: false,
-    }).format(d);
+    }).formatToParts(d);
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second}`;
   };
 
-  async function refresh() {
-    try {
-      const res = await fetch('/api/status');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      data = await res.json();
-      lastSync = `갱신: ${new Date().toLocaleTimeString('ko-KR')}`;
-    } catch (err) {
-      lastSync = `오류: ${(err as Error).message}`;
-    }
-  }
+  const parseTs = (v: unknown) => {
+    if (!v) return 0;
+    const s = String(v).trim();
+    const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(s);
+    const t = Date.parse(hasTz ? s : `${s.replace(' ', 'T')}Z`);
+    return Number.isNaN(t) ? 0 : t;
+  };
+
+  const getSigmaColor = (sigma: number) => {
+    if (sigma <= -3.0) return '#22c55e';
+    if (sigma >= 3.0) return '#ef4444';
+    return '#38bdf8';
+  };
+
+  const getSigmaPct = (sigma: number) =>
+    Math.min(100, Math.max(0, ((Number(sigma) + 3.5) / 7.0) * 100));
+
+  const pillClass = (status: string) => {
+    const map: Record<string, string> = {
+      ACTIVE: 'bg-emerald-500/15 text-emerald-400',
+      PENDING_BUY: 'bg-amber-500/15 text-amber-400',
+      CLOSED: 'bg-sky-400/15 text-sky-400',
+      CANCELLED: 'bg-slate-500/20 text-slate-300',
+      INSUFFICIENT_BALANCE: 'bg-red-500/15 text-red-400',
+    };
+    return map[status] || 'bg-slate-700 text-slate-200';
+  };
+
+  let markets = $derived(Object.values(data?.markets || {}) as any[]);
+
+  let activeTasks = $derived.by(() => {
+    const list = [...(data?.active_tasks || [])];
+    return list.sort((a, b) => {
+      const diff = parseTs(b.created_at) - parseTs(a.created_at);
+      return diff !== 0 ? diff : String(b.task_id || '').localeCompare(String(a.task_id || ''));
+    });
+  });
+
+  let closedTasks = $derived.by(() => {
+    const list = [...(data?.closed_tasks || [])];
+    return list.sort((a, b) => {
+      const diff =
+        parseTs(b.sold_at || b.updated_at || b.created_at) -
+        parseTs(a.sold_at || a.updated_at || a.created_at);
+      return diff !== 0 ? diff : String(b.task_id || '').localeCompare(String(a.task_id || ''));
+    });
+  });
+
+  let recentEvents = $derived((data?.recent_events || []) as any[]);
 
   async function selectTaskId(id: string) {
     crudTaskId = id;
@@ -58,7 +103,11 @@
     }
     const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`);
     const body = await res.json();
-    if (res.ok && body.task?.note != null) {
+    if (!res.ok) {
+      crudResult = JSON.stringify(body, null, 2);
+      return;
+    }
+    if (body.task && body.task.note != null) {
       crudNote = body.task.note;
     }
     crudResult = JSON.stringify(body, null, 2);
@@ -100,6 +149,26 @@
     if (res.ok) await refresh();
   }
 
+  async function refresh() {
+    try {
+      const wasAtBottom = logBoxEl
+        ? logBoxEl.scrollHeight - logBoxEl.scrollTop <= logBoxEl.clientHeight + 30
+        : true;
+
+      const res = await fetch('/api/status');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      data = await res.json();
+      lastSync = `갱신: ${new Date().toLocaleTimeString('ko-KR')}`;
+
+      await tick();
+      if (logBoxEl && wasAtBottom) {
+        logBoxEl.scrollTop = logBoxEl.scrollHeight;
+      }
+    } catch (err) {
+      lastSync = `오류: ${(err as Error).message}`;
+    }
+  }
+
   onMount(() => {
     refresh();
     timer = setInterval(refresh, 5000);
@@ -110,139 +179,317 @@
   });
 </script>
 
-<main class="mx-auto max-w-7xl space-y-4 bg-slate-950 p-4 text-slate-100">
-  <header class="flex flex-wrap items-center justify-between gap-2">
-    <h1 class="text-xl font-bold">📊 SigmaTrader (±3.0σ) 실시간 현황판</h1>
-    <span class="rounded-full border border-sky-700 bg-sky-950 px-3 py-1 text-xs text-sky-300">
-      {lastSync}
-    </span>
-  </header>
+<div class="min-h-screen bg-[#0f172a] p-4 text-[#f1f5f9]">
+  <div class="mx-auto max-w-[1280px] space-y-4">
+    <header class="flex flex-wrap items-center justify-between gap-2">
+      <h1 class="m-0 text-xl font-bold">📊 SigmaTrader (±3.0σ) 실시간 현황판</h1>
+      <span class="rounded-full border border-[#0284c7] bg-[#0284c7]/20 px-2.5 py-1 text-xs text-[#38bdf8]">
+        {lastSync}
+      </span>
+    </header>
 
-  {#if data}
-    <section class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      <div class="rounded-xl border border-slate-800 bg-slate-900 p-4">
-        <div class="text-xs text-slate-400">누적 실현손익 (CLOSED)</div>
-        <div class="mt-1 text-2xl font-bold {data.summary.total_pnl_krw >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
-          {data.summary.total_pnl_krw >= 0 ? '+' : ''}{fmtNum(data.summary.total_pnl_krw)}원
-        </div>
-      </div>
-
-      <div class="rounded-xl border border-slate-800 bg-slate-900 p-4">
-        <div class="text-xs text-slate-400">승률 / 청산 건수</div>
-        <div class="mt-1 text-2xl font-bold">
-          {data.summary.win_rate}% ({data.summary.win_count}/{data.summary.closed_count}건)
-        </div>
-      </div>
-
-      <div class="rounded-xl border border-slate-800 bg-slate-900 p-4">
-        <div class="text-xs text-slate-400">활성·대기 포지션 (투자원금)</div>
-        <div class="mt-1 text-2xl font-bold">
-          {data.summary.active_count}건 ({fmtNum(data.summary.active_invested_krw)}원)
-        </div>
-      </div>
-
-      <div class="rounded-xl border border-slate-800 bg-slate-900 p-4">
-        <div class="text-xs text-slate-400">잔액부족 스킵 건수</div>
-        <div class="mt-1 text-2xl font-bold text-amber-400">
-          {data.summary.insufficient_count}건
-        </div>
-      </div>
-    </section>
-
-    <section class="grid grid-cols-1 gap-3 md:grid-cols-2">
-      {#each Object.values(data.markets || {}) as m (m.market)}
-        <div class="rounded-xl border border-slate-800 bg-slate-900 p-4">
-          <div class="text-xs text-slate-400">{m.market} · 기준 {m.updated_at}</div>
-          <div class="mt-1 flex items-baseline justify-between">
-            <span class="text-2xl font-bold">{m.price}원</span>
-            <span class="font-bold {m.sigma <= -3.0 ? 'text-emerald-400' : m.sigma >= 3.0 ? 'text-rose-400' : 'text-sky-400'}">
-              {fmtSigma(m.sigma)}
-            </span>
-          </div>
-          <div class="mt-1 text-xs text-slate-400">
-            20SMA: {m.sma}원 · 알람발생: {m.alarm ? 'YES' : 'NO'}
+    {#if data?.summary}
+      {@const s = data.summary}
+      <section class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">누적 실현손익 (CLOSED)</div>
+          <div class="text-[1.45rem] font-bold {s.total_pnl_krw >= 0 ? 'text-[#22c55e]' : 'text-[#ef4444]'}">
+            {s.total_pnl_krw >= 0 ? '+' : ''}{fmtNum(s.total_pnl_krw)}원
           </div>
         </div>
-      {/each}
-    </section>
 
-    <section class="rounded-xl border border-slate-800 bg-slate-900 p-4">
-      <h2 class="mb-3 text-sm font-bold">🟢 활성 & 대기 중 Task</h2>
-      <div class="overflow-x-auto">
-        <table class="w-full border-collapse text-left text-sm">
-          <thead>
-            <tr class="border-b border-slate-800 text-slate-400">
-              <th class="p-2">Task ID</th>
-              <th class="p-2">마켓</th>
-              <th class="p-2">상태</th>
-              <th class="p-2">진입 시그마</th>
-              <th class="p-2">매수가</th>
-              <th class="p-2">투자원금</th>
-              <th class="p-2">생성시각(KST)</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each data.active_tasks || [] as t}
-              <tr class="border-b border-slate-800/60">
-                <td class="p-2">
-                  <button class="cursor-pointer font-mono text-xs underline decoration-dotted" onclick={() => selectTaskId(t.task_id)}>
-                    {t.task_id}
-                  </button>
-                </td>
-                <td class="p-2 font-bold">{t.market}</td>
-                <td class="p-2">{t.status}</td>
-                <td class="p-2 font-bold">{fmtSigma(t.buy_sigma ?? t.order_sigma)}</td>
-                <td class="p-2">{fmtNum(t.buy_price ?? t.target_buy_price)}원</td>
-                <td class="p-2">{fmtNum(t.buy_amount)}원</td>
-                <td class="p-2">{fmtKst(t.created_at)}</td>
+        <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">승률 / 청산 건수</div>
+          <div class="text-[1.45rem] font-bold">
+            {s.win_rate}% ({s.win_count}/{s.closed_count}건)
+          </div>
+        </div>
+
+        <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">활성·대기 포지션 (투자원금)</div>
+          <div class="text-[1.45rem] font-bold">
+            {s.active_count}건 ({fmtNum(s.active_invested_krw)}원)
+          </div>
+        </div>
+
+        <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">잔액부족 스킵 건수</div>
+          <div class="text-[1.45rem] font-bold text-[#f59e0b]">
+            {s.insufficient_count}건
+          </div>
+        </div>
+      </section>
+
+      <section class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        {#if markets.length === 0}
+          <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+            <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">시세 스냅샷 대기 중</div>
+            <div class="text-sm">1분봉 로그가 쌓이면 자동 표시됩니다.</div>
+          </div>
+        {:else}
+          {#each markets as m (m.market)}
+            {@const sigmaNum = Number(m.sigma ?? 0)}
+            {@const color = getSigmaColor(sigmaNum)}
+            {@const pct = getSigmaPct(sigmaNum)}
+            <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+              <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">{m.market} · 기준 {m.updated_at}</div>
+              <div class="flex items-baseline justify-between">
+                <span class="text-[1.45rem] font-bold">{m.price}원</span>
+                <span class="text-[1.15rem] font-bold" style="color: {color};">{fmtSigma(m.sigma)}</span>
+              </div>
+              <div class="mt-1 text-[0.8rem] text-[#94a3b8]">
+                20SMA: {m.sma}원 · 알람발생: {m.alarm ? 'YES' : 'NO'}
+              </div>
+              <div class="relative mt-2 h-2.5 overflow-hidden rounded-[6px] bg-[#0f172a]">
+                <div
+                  class="h-full transition-all duration-300"
+                  style="width: {pct}%; background: {color};"
+                ></div>
+              </div>
+            </div>
+          {/each}
+        {/if}
+      </section>
+
+      <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+        <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
+          <span>🟢 활성 & 대기 중 Task (매도 감시 대상 · 생성시각 최신순 · ID 클릭 시 관리창에 입력)</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-left text-[0.84rem]">
+            <thead>
+              <tr class="border-b border-[#334155] text-[#94a3b8]">
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">Task ID</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">마켓</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">상태</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">진입 시그마</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">목표/체결 매수가</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">수량</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">투자원금</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">생성시각(KST)</th>
               </tr>
-            {:else}
-              <tr><td colspan="7" class="p-3 text-slate-400">활성 또는 매수 대기 중인 Task가 없습니다.</td></tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    </section>
+            </thead>
+            <tbody>
+              {#each activeTasks as t (t.task_id)}
+                <tr class="border-b border-[#334155]">
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    <code
+                      class="cursor-pointer underline decoration-dotted"
+                      onclick={() => selectTaskId(t.task_id)}
+                    >
+                      {t.task_id}
+                    </code>
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold">{t.market}</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    <span class="rounded-[6px] px-2 py-0.5 text-xs font-semibold {pillClass(t.status)}">
+                      {t.status}
+                    </span>
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold">
+                    {fmtSigma(t.buy_sigma ?? t.order_sigma)}
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    {fmtNum(t.buy_price ?? t.target_buy_price)}원
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    {t.buy_qty ? Number(t.buy_qty).toFixed(6) : '-'}
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{fmtNum(t.buy_amount)}원</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{fmtKst(t.created_at)}</td>
+                </tr>
+              {:else}
+                <tr>
+                  <td colspan="8" class="px-1.5 py-2 text-[#94a3b8]">
+                    현재 활성 또는 매수 대기 중인 Task가 없습니다.
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
-    <section class="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3">
-      <h2 class="text-sm font-bold">🛠️ Task ID 관리</h2>
-      <div class="flex flex-wrap items-center gap-2">
-        <input
-          type="text"
-          bind:value={crudTaskId}
-          placeholder="task_id 입력"
-          class="min-w-60 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm"
-        />
-        <button class="rounded-lg bg-sky-600 px-3 py-1.5 text-sm font-semibold" onclick={loadTaskDetail}>조회</button>
-        <select bind:value={crudStatus} class="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm">
-          <option value="">상태 유지</option>
-          <option value="ACTIVE">ACTIVE</option>
-          <option value="PENDING_BUY">PENDING_BUY</option>
-          <option value="CLOSED">CLOSED</option>
-          <option value="CANCELLED">CANCELLED</option>
-          <option value="INSUFFICIENT_BALANCE">INSUFFICIENT_BALANCE</option>
-        </select>
-        <input
-          type="text"
-          bind:value={crudNote}
-          placeholder="메모(note) 수정"
-          class="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm"
-        />
-        <button class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-sm font-semibold" onclick={updateTask}>수정 저장</button>
-        <label class="flex items-center gap-1 text-xs text-slate-400">
-          <input type="checkbox" bind:checked={crudForce} /> 강제삭제
-        </label>
-        <button class="rounded-lg bg-rose-900 px-3 py-1.5 text-sm font-semibold" onclick={deleteTask}>삭제</button>
-      </div>
-      <pre class="max-h-56 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300">{crudResult}</pre>
-    </section>
+      <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+        <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
+          <span>💰 최근 청산 완료 내역 (CLOSED · 청산시각 최신순)</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-left text-[0.84rem]">
+            <thead>
+              <tr class="border-b border-[#334155] text-[#94a3b8]">
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">Task ID</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">마켓</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">매수→매도 시그마</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">매수가 → 매도가</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">실현손익</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">수익률</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">청산시각(KST)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each closedTasks as t (t.task_id)}
+                {@const pnl = Number(t.pnl_krw || 0)}
+                {@const cls = pnl >= 0 ? 'text-[#22c55e]' : 'text-[#ef4444]'}
+                <tr class="border-b border-[#334155]">
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    <code
+                      class="cursor-pointer underline decoration-dotted"
+                      onclick={() => selectTaskId(t.task_id)}
+                    >
+                      {t.task_id}
+                    </code>
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold">{t.market}</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    {fmtSigma(t.buy_sigma)} → <b>{fmtSigma(t.sell_sigma)}</b>
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    {fmtNum(t.buy_price)} → <b>{fmtNum(t.sell_price)}원</b>
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold {cls}">
+                    {pnl >= 0 ? '+' : ''}{fmtNum(pnl)}원
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2 {cls}">
+                    {t.pnl_pct != null
+                      ? `${t.pnl_pct >= 0 ? '+' : ''}${Number(t.pnl_pct).toFixed(2)}%`
+                      : '-'}
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{fmtKst(t.sold_at)}</td>
+                </tr>
+              {:else}
+                <tr>
+                  <td colspan="7" class="px-1.5 py-2 text-[#94a3b8]">
+                    청산 완료된 거래 내역이 없습니다.
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
-    <section class="rounded-xl border border-slate-800 bg-slate-900 p-4">
-      <div class="mb-2 flex items-center justify-between">
-        <h2 class="text-sm font-bold">📜 실시간 엔진 로그</h2>
-        <a href="/12345" target="_blank" class="text-xs text-sky-400 hover:underline">전체 텍스트 보기 ↗</a>
-      </div>
-      <pre class="max-h-72 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300">{data.recent_logs || '로그 없음'}</pre>
-    </section>
-  {/if}
-</main>
+      <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+        <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
+          <span>🛠️ Task ID 관리 (조회 · 상태/메모 수정 · 삭제)</span>
+        </div>
+        <div class="mb-2.5 flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            bind:value={crudTaskId}
+            placeholder="task_id 입력 (예: tsk_KRW-ETH_20261201_...)"
+            class="min-w-[260px] flex-1 rounded-[6px] border border-[#334155] bg-[#0f172a] px-2.5 py-[7px] text-[0.84rem] text-[#f1f5f9]"
+          />
+          <button
+            type="button"
+            onclick={loadTaskDetail}
+            class="cursor-pointer rounded-[6px] border border-[#0284c7] bg-[#0284c7] px-2.5 py-[7px] text-[0.84rem] font-semibold text-white hover:border-[#38bdf8]"
+          >
+            조회
+          </button>
+          <select
+            bind:value={crudStatus}
+            class="rounded-[6px] border border-[#334155] bg-[#0f172a] px-2.5 py-[7px] text-[0.84rem] text-[#f1f5f9]"
+          >
+            <option value="">상태 유지</option>
+            <option value="ACTIVE">ACTIVE</option>
+            <option value="PENDING_BUY">PENDING_BUY</option>
+            <option value="CLOSED">CLOSED</option>
+            <option value="CANCELLED">CANCELLED</option>
+            <option value="INSUFFICIENT_BALANCE">INSUFFICIENT_BALANCE</option>
+          </select>
+          <input
+            type="text"
+            bind:value={crudNote}
+            placeholder="메모(note) 수정 내용"
+            class="min-w-[180px] rounded-[6px] border border-[#334155] bg-[#0f172a] px-2.5 py-[7px] text-[0.84rem] text-[#f1f5f9]"
+          />
+          <button
+            type="button"
+            onclick={updateTask}
+            class="cursor-pointer rounded-[6px] border border-[#334155] bg-[#0f172a] px-2.5 py-[7px] text-[0.84rem] font-semibold text-[#f1f5f9] hover:border-[#38bdf8]"
+          >
+            수정 저장
+          </button>
+          <label class="flex items-center gap-1 text-[0.82rem] text-[#94a3b8]">
+            <input type="checkbox" bind:checked={crudForce} /> 강제삭제(ACTIVE/PENDING)
+          </label>
+          <button
+            type="button"
+            onclick={deleteTask}
+            class="cursor-pointer rounded-[6px] border border-[#dc2626] bg-[#991b1b] px-2.5 py-[7px] text-[0.84rem] font-semibold text-white hover:border-[#38bdf8]"
+          >
+            삭제
+          </button>
+        </div>
+        <pre class="m-0 max-h-[220px] overflow-y-auto rounded-[8px] border border-[#334155] bg-[#020617] p-3 text-[0.78rem] leading-[1.45] text-[#cbd5e1]">{crudResult}</pre>
+      </section>
+
+      <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+        <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
+          <span>⚡ 최근 주문 이벤트 & 주문 사유 (order_sigma)</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-left text-[0.84rem]">
+            <thead>
+              <tr class="border-b border-[#334155] text-[#94a3b8]">
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">시각(KST)</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">Task ID</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">마켓</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">구분</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">주문 시그마</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">주문가격</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">수량</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">상태</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each recentEvents as e, idx (e.id ?? `${e.task_id}-${e.created_at}-${idx}`)}
+                <tr class="border-b border-[#334155]">
+                  <td class="whitespace-nowrap px-1.5 py-2">{fmtKst(e.created_at)}</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    <code
+                      class="cursor-pointer underline decoration-dotted"
+                      onclick={() => selectTaskId(e.task_id)}
+                    >
+                      {e.task_id}
+                    </code>
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold">{e.market}</td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold {e.side === 'bid' ? 'text-[#22c55e]' : 'text-[#ef4444]'}">
+                    {e.side === 'bid' ? '매수(BID)' : '매도(ASK)'}
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold">{fmtSigma(e.order_sigma)}</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{fmtNum(e.price)}원</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    {e.volume ? Number(e.volume).toFixed(6) : '-'}
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{e.state}</td>
+                </tr>
+              {:else}
+                <tr>
+                  <td colspan="8" class="px-1.5 py-2 text-[#94a3b8]">
+                    기록된 주문 이벤트가 없습니다.
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+        <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
+          <span>📜 실시간 엔진 로그 (최근 80줄)</span>
+          <a href="/12345" target="_blank" class="text-[0.8rem] font-normal text-[#38bdf8] no-underline">
+            전체 텍스트 보기 ↗
+          </a>
+        </div>
+        <pre
+          bind:this={logBoxEl}
+          class="m-0 max-h-[320px] overflow-y-auto rounded-[8px] border border-[#334155] bg-[#020617] p-3 text-[0.78rem] leading-[1.45] text-[#cbd5e1]"
+        >{data.recent_logs || '로그 없음'}</pre>
+      </section>
+    {/if}
+  </div>
+</div>
