@@ -12,6 +12,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+
 # 프로젝트 루트를 sys.path에 추가해 data/sqlite_crud.py import 지원
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -30,6 +33,11 @@ VIEWER_USER = os.getenv("LOG_VIEWER_USER", "admin")
 VIEWER_PASS = os.getenv("LOG_VIEWER_PASS", "")
 
 store = TaskStore(DB_PATH, HISTORY_JSON_PATH, timeout=15.0)
+
+DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
+
+if (DIST_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets"), name="assets")
 
 class TaskUpdateRequest(BaseModel):
     status: str | None = None
@@ -94,6 +102,13 @@ def parse_latest_market_snapshots(max_lines: int = 200) -> dict:
                 }
     return snapshots
 
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard(_: bool = Depends(check_auth)):
+    index_file = DIST_DIR / "index.html"
+    if index_file.exists():
+        return FileResponse(index_file)
+    return HTMLResponse("<h1>Frontend dist not found</h1>", status_code=404)
 
 @app.get("/api/status", response_class=JSONResponse)
 def api_status(_: bool = Depends(check_auth)):
