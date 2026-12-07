@@ -1,14 +1,10 @@
 import asyncio
-import hashlib
 import json
-import logging
-import os
 import time
 import uuid
 from datetime import datetime, timezone
 
 import httpx
-import jwt
 import numpy as np
 import websockets
 from dotenv import load_dotenv
@@ -30,6 +26,7 @@ from utils.telegram import send_telegram
 from utils.upbit_api import (
     calc_avg_executed_price,
     cancel_order,
+    fetch_latest_20_candles,
     fetch_past_19_closes,
     get_krw_balance,
     get_order_detail,
@@ -243,69 +240,6 @@ async def monitor_and_reprice_buy(
     except Exception as e:
         logger.error(f"[매수 감시/정정 오류] task_id={task_id} | {e}")
 
-# ---------------- 비동기 체결 감시 태스크 ----------------
-async def monitor_buy_fill(
-    client: httpx.AsyncClient,
-    store: TaskStore,
-    task_id: str,
-    market: str,
-    order_uuid: str,
-    order_sigma: float,
-    target_price: float,
-    target_qty: float,
-    max_polls: int = 120,
-    poll_interval: float = 2.0,
-):
-    """매수 주문 체결 여부를 비동기로 추적하고 체결 시 ACTIVE Task로 확정"""
-    try:
-        for _ in range(max_polls):
-            await asyncio.sleep(poll_interval)
-            info = await get_order_detail(client, order_uuid)
-            state = info.get("state")
-            executed_vol = float(info.get("executed_volume", 0.0))
-
-            if state == "done" and executed_vol > 0:
-                avg_price = calc_avg_executed_price(info, target_price)
-                raw_buy_krw = avg_price * executed_vol
-                paid_buy_fee = info.get("paid_fee")
-                buy_fee_krw = float(paid_buy_fee) if paid_buy_fee is not None else (raw_buy_krw * FEE_RATE)
-                actual_amount = raw_buy_krw + buy_fee_krw
-
-                await store.update_task(
-                    task_id,
-                    {
-                        "status": "ACTIVE",
-                        "is_active": 1,
-                        "buy_price": avg_price,
-                        "buy_qty": executed_vol,
-                        "buy_amount": actual_amount,
-                        "bought_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
-                await store.log_order_event(task_id, market, "bid", order_uuid, order_sigma, avg_price, executed_vol, "DONE")
-                logger.info(
-                    f"[매수 체결완료] task_id={task_id} | market={market} | sigma={order_sigma:+.2f}σ | "
-                    f"체결가={avg_price:,.0f}원 | 수량={executed_vol:.6f} | 수수료={buy_fee_krw:,.2f}원"
-                )
-                msg = (
-                    f"✅ <b>[{market}] 매수 체결 완료</b>\n"
-                    f"• Task ID: <code>{task_id}</code>\n"
-                    f"• 주문 시그마: <b>{order_sigma:+.2f}σ</b>\n"
-                    f"• 체결가: <b>{avg_price:,.0f}원</b>\n"
-                    f"• 체결수량: {executed_vol:.6f} (투입 {actual_amount:,.0f}원, 수수료 {buy_fee_krw:,.1f}원)"
-                )
-                await send_telegram(client, msg)
-                return
-
-            if state == "cancel":
-                await store.update_task(task_id, {"status": "CANCELLED", "is_active": 0, "note": "주문 취소됨"})
-                await store.log_order_event(task_id, market, "bid", order_uuid, order_sigma, target_price, executed_vol, "CANCEL")
-                return
-
-        logger.warning(f"[매수 체결 대기 타임아웃] task_id={task_id} | uuid={order_uuid}")
-    except Exception as e:
-        logger.error(f"[매수 체결 감시 오류] task_id={task_id} | {e}")
-
 
 async def monitor_sell_fill(
     client: httpx.AsyncClient,
@@ -396,7 +330,7 @@ async def handle_lower_break(client: httpx.AsyncClient, store: TaskStore, market
         if await store.has_pending_buy_task(market):
             logger.info(f"[매수 중복 스킵] market={market} | 이미 진행 중인 PENDING_BUY 태스크 존재")
             return
-        
+
         target_sigma = await resolve_target_sigma(market, "buy", sigma, {"price": price, "mean": mean, "std": std})
         target_price = round_to_upbit_tick(mean - (target_sigma * std), side="bid")
         if target_price <= 0:
@@ -448,7 +382,7 @@ async def handle_lower_break(client: httpx.AsyncClient, store: TaskStore, market
                 "target_buy_price": target_price,
                 "buy_qty": qty,
                 "buy_amount": ORDER_AMOUNT_KRW,
-                "note": "수 주문 접수 - 1분 단위 체결 감시 및 정정 대기",
+                "note": "매수 주문 접수 - 1분 단위 체결 감시 및 정정 대기",
             }
         )
         await store.log_order_event(task_id, market, "bid", order_uuid, sigma, target_price, qty, "PLACED")
@@ -467,7 +401,7 @@ async def handle_lower_break(client: httpx.AsyncClient, store: TaskStore, market
         await send_telegram(client, msg)
 
         asyncio.create_task(
-            monitor_buy_fill(client, store, task_id, market, order_uuid, sigma, target_price, qty)
+            monitor_and_reprice_buy(client, store, task_id, market, order_uuid, sigma, target_price, qty)
         )
     except Exception as e:
         logger.error(f"[매수 주문 처리 오류] market={market} | sigma={sigma:+.2f}σ | {e}")
@@ -495,7 +429,6 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
         sell_qty = float(target_task["buy_qty"])
         sell_price = max(target_sell_price, round_to_upbit_tick(price, side="ask"))
 
-        # 수수료(매수+매도 왕복) 반영 손익분기 단가 계산
         raw_buy_cost = buy_price * sell_qty
         actual_buy_amount = float(target_task.get("buy_amount") or raw_buy_cost)
         if actual_buy_amount <= raw_buy_cost * 1.0001:
@@ -504,7 +437,6 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
             unit_buy_cost = actual_buy_amount / sell_qty
         breakeven_price = unit_buy_cost / (1.0 - FEE_RATE)
 
-        # 매수가(및 왕복 수수료 보전가)보다 매도 +3σ 가격이 낮거나 같으면 Loss 방지를 위해 매도 스킵
         if sell_price <= breakeven_price:
             logger.info(
                 f"[매도 스킵-손실방지] task_id={task_id} | market={market} | sigma={sigma:+.2f}σ | "
@@ -576,7 +508,10 @@ async def run_sigma_watcher():
         for m, closes in zip(MARKETS, initial_candles):
             state[m]["past_19"] = closes
 
-        logger.info(f"[{', '.join(MARKETS)}] {UNIT}분봉 실주문 엔진 시작 (기준: ±{SIGMA_THRESHOLD}σ, 단위: {ORDER_AMOUNT_KRW:,.0f}원, 수수료: {FEE_RATE*100:.2f}%)")
+        logger.info(
+            f"[{', '.join(MARKETS)}] {UNIT}분봉 실주문 엔진 시작 "
+            f"(기준: ±{SIGMA_THRESHOLD}σ, 단위: {ORDER_AMOUNT_KRW:,.0f}원, 수수료: {FEE_RATE*100:.2f}%, 정정: {MAX_REPRICE_ATTEMPTS}회)"
+        )
 
         while True:
             try:
@@ -599,7 +534,6 @@ async def run_sigma_watcher():
                         now_ts = time.time()
                         now_dt = datetime.fromtimestamp(now_ts)
 
-                        # 1. 매분 요약 로그 (알람=True/False)
                         if last_logged_minute is None:
                             last_logged_minute = now_dt.minute
                         elif now_dt.minute != last_logged_minute:
@@ -617,14 +551,12 @@ async def run_sigma_watcher():
 
                         m_state = state[market]
 
-                        # 2. 캔들 롤오버 시 과거 19개 종가 갱신
                         candle_slot = ts_ms // (UNIT * 60 * 1000)
                         if m_state["current_candle_slot"] is not None and candle_slot != m_state["current_candle_slot"]:
                             m_state["past_19"] = await fetch_past_19_closes(http_client, market)
                             m_state["alert_state"] = "NORMAL"
                         m_state["current_candle_slot"] = candle_slot
 
-                        # 3. 20기간 모표준편차(ddof=0) 시그마 계산
                         window = np.array(m_state["past_19"] + [price], dtype=float)
                         mean = window.mean()
                         std = window.std(ddof=0)
@@ -634,7 +566,6 @@ async def run_sigma_watcher():
                         sigma = (price - mean) / std
                         m_state["latest_snapshot"] = {"price": price, "mean": mean, "sigma": sigma}
 
-                        # 4. 하단 이탈 (-3σ) -> 매수
                         if sigma <= -SIGMA_THRESHOLD:
                             if (
                                 m_state["alert_state"] != "LOWER_BREAK"
@@ -647,7 +578,6 @@ async def run_sigma_watcher():
                                     handle_lower_break(http_client, store, market, price, mean, std, sigma)
                                 )
 
-                        # 5. 상단 돌파 (+3σ) -> 최저 매수가 ACTIVE Task 매도
                         elif sigma >= SIGMA_THRESHOLD:
                             if (
                                 m_state["alert_state"] != "UPPER_BREAK"
@@ -660,7 +590,6 @@ async def run_sigma_watcher():
                                     handle_upper_break(http_client, store, market, price, mean, std, sigma)
                                 )
 
-                        # 6. 밴드 내 복귀 시 히스테리시스 리셋
                         elif -(SIGMA_THRESHOLD - 0.05) < sigma < (SIGMA_THRESHOLD - 0.05):
                             m_state["alert_state"] = "NORMAL"
 
