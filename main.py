@@ -47,6 +47,195 @@ async def resolve_target_sigma(market: str, side: str, current_sigma: float, con
     return SIGMA_THRESHOLD
 
 # ---------------- 비동기 체결 감시 및 주문 정정 태스크 ----------------
+async def monitor_and_reprice_sell(
+    client: httpx.AsyncClient,
+    store: TaskStore,
+    task: dict,
+    initial_uuid: str,
+    initial_sigma: float,
+    initial_price: float,
+    sell_qty: float,
+    poll_interval: float = 2.0,
+):
+    """
+    t=0 매도 주문 후 1분(UNIT분) 동안 체결 감시.
+    미체결 시 t+1 최신 캔들로 시그마를 재계산하여:
+      - 여전히 상단 돌파(+SIGMA_THRESHOLD 이상)이고 손익분기 이상이면 취소 후 새 +3σ 호가로 정정
+      - 밴드 내 복귀 또는 손익분기 미달 시 미체결 주문 취소 후 ACTIVE로 복귀
+    """
+    task_id = task["task_id"]
+    market = task["market"]
+    buy_price = float(task["buy_price"])
+
+    raw_buy_cost = buy_price * sell_qty
+    actual_buy_amount = float(task.get("buy_amount") or raw_buy_cost)
+    if actual_buy_amount <= raw_buy_cost * 1.0001:
+        unit_buy_cost = buy_price * (1.0 + FEE_RATE)
+    else:
+        unit_buy_cost = actual_buy_amount / sell_qty
+    breakeven_price = unit_buy_cost / (1.0 - FEE_RATE)
+
+    current_uuid = initial_uuid
+    current_sigma = initial_sigma
+    current_price = initial_price
+    polls_per_candle = max(1, int((UNIT * 60) / poll_interval))
+
+    try:
+        for attempt in range(MAX_REPRICE_ATTEMPTS + 1):
+            for _ in range(polls_per_candle):
+                await asyncio.sleep(poll_interval)
+                info = await get_order_detail(client, current_uuid)
+                state = info.get("state")
+                executed_vol = float(info.get("executed_volume", 0.0))
+
+                if state == "done" and executed_vol > 0:
+                    sell_price = calc_avg_executed_price(info, current_price)
+                    sell_proceeds = sell_price * executed_vol
+
+                    paid_sell_fee = info.get("paid_fee")
+                    sell_fee_krw = float(paid_sell_fee) if paid_sell_fee is not None else (sell_proceeds * FEE_RATE)
+                    total_sell_krw = sell_proceeds - sell_fee_krw
+                    total_buy_krw = unit_buy_cost * executed_vol
+
+                    pnl_krw = total_sell_krw - total_buy_krw
+                    pnl_pct = (pnl_krw / total_buy_krw * 100.0) if total_buy_krw > 0 else 0.0
+                    outcome = "PROFIT" if pnl_krw >= 0 else "LOSS"
+
+                    await store.update_task(
+                        task_id,
+                        {
+                            "status": "CLOSED",
+                            "is_active": 0,
+                            "sell_order_uuid": current_uuid,
+                            "sell_sigma": current_sigma,
+                            "target_sell_price": current_price,
+                            "sell_price": sell_price,
+                            "sold_at": datetime.now(timezone.utc).isoformat(),
+                            "pnl_krw": pnl_krw,
+                            "pnl_pct": pnl_pct,
+                            "outcome": outcome,
+                            "note": f"매도 체결 완료 (정정 {attempt}회)",
+                        },
+                    )
+                    await store.log_order_event(task_id, market, "ask", current_uuid, current_sigma, sell_price, executed_vol, "DONE")
+                    logger.info(
+                        f"[매도 체결완료] task_id={task_id} | market={market} | 매도시그마={current_sigma:+.2f}σ | "
+                        f"매수가={buy_price:,.0f} -> 매도가={sell_price:,.0f} | 실질손익={pnl_krw:+,.2f}원 ({pnl_pct:+.2f}%) | 정정={attempt}회"
+                    )
+                    msg = (
+                        f"💰 <b>[{market}] 매도 체결 완료 ({outcome})</b>\n"
+                        f"• Task ID: <code>{task_id}</code>\n"
+                        f"• 매수/매도 시그마: {float(task.get('buy_sigma') or 0):+.2f}σ → <b>{current_sigma:+.2f}σ</b> (정정 {attempt}회)\n"
+                        f"• 매수가 / 매도가: {buy_price:,.0f}원 → <b>{sell_price:,.0f}원</b>\n"
+                        f"• 실질손익(수수료반영): <b>{pnl_krw:+,.2f}원 ({pnl_pct:+.2f}%)</b>"
+                    )
+                    await send_telegram(client, msg)
+                    return
+
+                if state == "cancel":
+                    await store.update_task(
+                        task_id,
+                        {"status": "ACTIVE", "is_active": 1, "sell_order_uuid": None, "note": "매도 주문 취소 - ACTIVE 복귀"},
+                    )
+                    await store.log_order_event(task_id, market, "ask", current_uuid, current_sigma, current_price, executed_vol, "CANCEL")
+                    return
+
+            # 1분 경과 후 미체결 -> 기존 매도 주문 취소 시도
+            try:
+                await cancel_order(client, current_uuid)
+            except Exception as ce:
+                latest_info = await get_order_detail(client, current_uuid)
+                if latest_info.get("state") == "done" and float(latest_info.get("executed_volume", 0.0)) > 0:
+                    continue
+                logger.warning(f"[매도 주문 취소 실패/재시도] task_id={task_id} | uuid={current_uuid} | {ce}")
+
+            await asyncio.sleep(0.3)
+            after_info = await get_order_detail(client, current_uuid)
+            if after_info.get("state") == "done" and float(after_info.get("executed_volume", 0.0)) > 0:
+                continue
+
+            await store.log_order_event(task_id, market, "ask", current_uuid, current_sigma, current_price, sell_qty, "CANCEL_TIMEOUT_1M")
+
+            if attempt >= MAX_REPRICE_ATTEMPTS:
+                await store.update_task(
+                    task_id,
+                    {"status": "ACTIVE", "is_active": 1, "sell_order_uuid": None, "note": "매도 최대 정정 횟수 초과 - ACTIVE 복귀"},
+                )
+                logger.info(f"[매도 정정 종료] task_id={task_id} | market={market} | 최대 정정 횟수 초과 -> ACTIVE 복귀")
+                return
+
+            # t+1 시점 최신 캔들로 시그마 재계산
+            candles = await fetch_latest_20_candles(client, market)
+            latest_price = float(candles[0]["trade_price"])
+            closes_20 = np.array([float(c["trade_price"]) for c in reversed(candles[:20])], dtype=float)
+            mean = closes_20.mean()
+            std = closes_20.std(ddof=0)
+            new_sigma = ((latest_price - mean) / std) if std > 0 else 0.0
+
+            # 상단 돌파 이탈 시 ACTIVE로 복귀
+            if new_sigma < SIGMA_THRESHOLD:
+                await store.update_task(
+                    task_id,
+                    {
+                        "status": "ACTIVE",
+                        "is_active": 1,
+                        "sell_order_uuid": None,
+                        "note": f"t+{attempt + 1} 상단 이탈 종료(σ={new_sigma:+.2f}) - ACTIVE 복귀",
+                    },
+                )
+                logger.info(f"[매도 취소-상단종료] task_id={task_id} | market={market} | new_sigma={new_sigma:+.2f}σ -> ACTIVE 복귀")
+                return
+
+            target_sigma = await resolve_target_sigma(market, "sell", new_sigma, {"price": latest_price, "mean": mean, "std": std})
+            new_sell_price = max(
+                round_to_upbit_tick(mean + (target_sigma * std), side="ask"),
+                round_to_upbit_tick(latest_price, side="ask"),
+            )
+
+            # 손익분기 하한선 미달 시 스킵 후 ACTIVE 복귀
+            if new_sell_price <= breakeven_price:
+                await store.update_task(
+                    task_id,
+                    {
+                        "status": "ACTIVE",
+                        "is_active": 1,
+                        "sell_order_uuid": None,
+                        "note": f"t+{attempt + 1} 손익분기({breakeven_price:,.0f}) 미달 스킵 - ACTIVE 복귀",
+                    },
+                )
+                logger.info(
+                    f"[매도 정정스킵-손실방지] task_id={task_id} | market={market} | "
+                    f"new_sell={new_sell_price:,.0f} <= breakeven={breakeven_price:,.0f} -> ACTIVE 복귀"
+                )
+                return
+
+            new_order = await place_limit_order(client, market, "ask", new_sell_price, sell_qty)
+            new_uuid = new_order.get("uuid")
+
+            await store.update_task(
+                task_id,
+                {
+                    "status": "PENDING_SELL",
+                    "is_active": 1,
+                    "sell_order_uuid": new_uuid,
+                    "sell_sigma": new_sigma,
+                    "target_sell_price": new_sell_price,
+                    "note": f"t+{attempt + 1} 매도 정정 ({current_price:,.0f} -> {new_sell_price:,.0f}원, σ={new_sigma:+.2f})",
+                },
+            )
+            await store.log_order_event(task_id, market, "ask", new_uuid, new_sigma, new_sell_price, sell_qty, "REPLACED")
+            logger.info(
+                f"[매도 주문정정] task_id={task_id} | market={market} | "
+                f"{current_price:,.0f}원 -> {new_sell_price:,.0f}원 | new_sigma={new_sigma:+.2f}σ | uuid={new_uuid}"
+            )
+
+            current_uuid = new_uuid
+            current_sigma = new_sigma
+            current_price = new_sell_price
+
+    except Exception as e:
+        logger.error(f"[매도 감시/정정 오류] task_id={task_id} | {e}")
+
 async def monitor_and_reprice_buy(
     client: httpx.AsyncClient,
     store: TaskStore,
@@ -240,90 +429,6 @@ async def monitor_and_reprice_buy(
     except Exception as e:
         logger.error(f"[매수 감시/정정 오류] task_id={task_id} | {e}")
 
-
-async def monitor_sell_fill(
-    client: httpx.AsyncClient,
-    store: TaskStore,
-    task: dict,
-    order_uuid: str,
-    sell_sigma: float,
-    target_sell_price: float,
-    max_polls: int = 120,
-    poll_interval: float = 2.0,
-):
-    """매도 주문 체결 여부를 비동기로 추적하고 수수료 반영 손익 기록 후 비활성(CLOSED) 처리"""
-    task_id = task["task_id"]
-    market = task["market"]
-    buy_price = float(task["buy_price"])
-    buy_qty = float(task["buy_qty"])
-
-    try:
-        for _ in range(max_polls):
-            await asyncio.sleep(poll_interval)
-            info = await get_order_detail(client, order_uuid)
-            state = info.get("state")
-            executed_vol = float(info.get("executed_volume", 0.0))
-
-            if state == "done" and executed_vol > 0:
-                sell_price = calc_avg_executed_price(info, target_sell_price)
-                sell_proceeds = sell_price * executed_vol
-
-                raw_buy_cost = buy_price * executed_vol
-                actual_buy_amount = float(task.get("buy_amount") or raw_buy_cost)
-                if actual_buy_amount <= raw_buy_cost * 1.0001:
-                    total_buy_krw = raw_buy_cost * (1.0 + FEE_RATE)
-                else:
-                    total_buy_krw = actual_buy_amount
-
-                paid_sell_fee = info.get("paid_fee")
-                sell_fee_krw = float(paid_sell_fee) if paid_sell_fee is not None else (sell_proceeds * FEE_RATE)
-                total_sell_krw = sell_proceeds - sell_fee_krw
-
-                pnl_krw = total_sell_krw - total_buy_krw
-                pnl_pct = (pnl_krw / total_buy_krw * 100.0) if total_buy_krw > 0 else 0.0
-                outcome = "PROFIT" if pnl_krw >= 0 else "LOSS"
-
-                await store.update_task(
-                    task_id,
-                    {
-                        "status": "CLOSED",
-                        "is_active": 0,
-                        "sell_order_uuid": order_uuid,
-                        "sell_sigma": sell_sigma,
-                        "target_sell_price": target_sell_price,
-                        "sell_price": sell_price,
-                        "sold_at": datetime.now(timezone.utc).isoformat(),
-                        "pnl_krw": pnl_krw,
-                        "pnl_pct": pnl_pct,
-                        "outcome": outcome,
-                    },
-                )
-                await store.log_order_event(task_id, market, "ask", order_uuid, sell_sigma, sell_price, executed_vol, "DONE")
-                logger.info(
-                    f"[매도 체결완료] task_id={task_id} | market={market} | 매도시그마={sell_sigma:+.2f}σ | "
-                    f"매수가={buy_price:,.0f} -> 매도가={sell_price:,.0f} | 매도수수료={sell_fee_krw:,.2f}원 | "
-                    f"실질손익={pnl_krw:+,.2f}원 ({pnl_pct:+.2f}%) | {outcome}"
-                )
-                msg = (
-                    f"💰 <b>[{market}] 매도 체결 완료 ({outcome})</b>\n"
-                    f"• Task ID: <code>{task_id}</code>\n"
-                    f"• 매수/매도 시그마: {float(task.get('buy_sigma') or 0):+.2f}σ → <b>{sell_sigma:+.2f}σ</b>\n"
-                    f"• 매수가 / 매도가: {buy_price:,.0f}원 → <b>{sell_price:,.0f}원</b>\n"
-                    f"• 실질손익(수수료반영): <b>{pnl_krw:+,.2f}원 ({pnl_pct:+.2f}%)</b>"
-                )
-                await send_telegram(client, msg)
-                return
-
-            if state == "cancel":
-                await store.update_task(task_id, {"status": "ACTIVE", "is_active": 1, "note": "매도 주문 취소 - 재대기"})
-                await store.log_order_event(task_id, market, "ask", order_uuid, sell_sigma, target_sell_price, executed_vol, "CANCEL")
-                return
-
-        logger.warning(f"[매도 체결 대기 타임아웃] task_id={task_id} | uuid={order_uuid}")
-    except Exception as e:
-        logger.error(f"[매도 체결 감시 오류] task_id={task_id} | {e}")
-
-
 # ---------------- 매수/매도 주문 집행 ----------------
 async def handle_lower_break(client: httpx.AsyncClient, store: TaskStore, market: str, price: float, mean: float, std: float, sigma: float):
     try:
@@ -459,6 +564,8 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
         await store.update_task(
             task_id,
             {
+                "status": "PENDING_SELL",
+                "is_active": 1, 
                 "sell_order_uuid": order_uuid,
                 "sell_sigma": sigma,
                 "target_sell_price": sell_price,
