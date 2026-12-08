@@ -587,7 +587,9 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
         )
         await send_telegram(client, msg)
 
-        asyncio.create_task(monitor_sell_fill(client, store, target_task, order_uuid, sigma, sell_price))
+        asyncio.create_task(
+            monitor_and_reprice_sell(client, store, target_task, order_uuid, sigma, sell_price, sell_qty)
+        )
     except Exception as e:
         logger.error(f"[매도 주문 처리 오류] market={market} | sigma={sigma:+.2f}σ | {e}")
 
