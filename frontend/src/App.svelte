@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
+  import TaskDetailView from './components/TaskDetailView.svelte';
 
   let data: any = $state(null);
   let lastSync = $state('동기화 중...');
+  let pathname = $state(typeof window !== 'undefined' ? window.location.pathname : '/');
 
   let crudTaskId = $state('');
   let crudStatus = $state('');
@@ -12,6 +14,32 @@
 
   let logBoxEl: HTMLPreElement | null = $state(null);
   let timer: ReturnType<typeof setInterval> | null = null;
+
+  const parseTaskIdFromPath = (path: string): string | null => {
+    const trimmed = path.replace(/^\/+|\/+$/g, '');
+    if (!trimmed || trimmed === '12345') return null;
+    if (trimmed.startsWith('api/')) return null;
+    return decodeURIComponent(trimmed.split('/')[0]);
+  };
+
+  let activeTaskId = $derived(parseTaskIdFromPath(pathname));
+
+  function navigateToTask(id: string) {
+    if (!id) return;
+    crudTaskId = id;
+    const nextPath = `/${encodeURIComponent(id)}`;
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    pathname = nextPath;
+  }
+
+  function navigateHome() {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.pushState({}, '', '/');
+    }
+    pathname = '/';
+  }
 
   const fmtNum = (v: unknown) =>
     v == null ? '-' : Number(v).toLocaleString('ko-KR');
@@ -61,6 +89,7 @@
     const map: Record<string, string> = {
       ACTIVE: 'bg-emerald-500/15 text-emerald-400',
       PENDING_BUY: 'bg-amber-500/15 text-amber-400',
+      PENDING_SELL: 'bg-purple-500/15 text-purple-300',
       CLOSED: 'bg-sky-400/15 text-sky-400',
       CANCELLED: 'bg-slate-500/20 text-slate-300',
       INSUFFICIENT_BALANCE: 'bg-red-500/15 text-red-400',
@@ -89,11 +118,6 @@
   });
 
   let recentEvents = $derived((data?.recent_events || []) as any[]);
-
-  async function selectTaskId(id: string) {
-    crudTaskId = id;
-    await loadTaskDetail();
-  }
 
   async function loadTaskDetail() {
     const id = crudTaskId.trim();
@@ -169,12 +193,18 @@
     }
   }
 
+  const handlePopState = () => {
+    pathname = window.location.pathname;
+  };
+
   onMount(() => {
+    window.addEventListener('popstate', handlePopState);
     refresh();
     timer = setInterval(refresh, 5000);
   });
 
   onDestroy(() => {
+    window.removeEventListener('popstate', handlePopState);
     if (timer) clearInterval(timer);
   });
 </script>
@@ -182,13 +212,19 @@
 <div class="min-h-screen bg-[#0f172a] p-4 text-[#f1f5f9]">
   <div class="mx-auto max-w-[1280px] space-y-4">
     <header class="flex flex-wrap items-center justify-between gap-2">
-      <h1 class="m-0 text-xl font-bold">📊 SigmaTrader (±3.0σ) 실시간 현황판</h1>
+      <h1 class="m-0 cursor-pointer text-xl font-bold" onclick={navigateHome} > 📊 SigmaTrader (±3.0σ) 실시간 현황판 </h1>
       <span class="rounded-full border border-[#0284c7] bg-[#0284c7]/20 px-2.5 py-1 text-xs text-[#38bdf8]">
         {lastSync}
       </span>
     </header>
 
-    {#if data?.summary}
+    {#if activeTaskId}
+      <TaskDetailView
+        taskId={activeTaskId}
+        fallbackEvents={recentEvents}
+        onBack={navigateHome}
+      />
+    {:else if data?.summary}
       {@const s = data.summary}
       <section class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
@@ -253,7 +289,7 @@
 
       <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
         <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
-          <span>🟢 활성 & 대기 중 Task (매도 감시 대상 · 생성시각 최신순 · ID 클릭 시 관리창에 입력)</span>
+          <span>🟢 활성 & 대기 중 Task (매도 감시 대상 · 생성시각 최신순 · ID 클릭 시 상세 페이지 이동)</span>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full border-collapse text-left text-[0.84rem]">
@@ -274,8 +310,8 @@
                 <tr class="border-b border-[#334155]">
                   <td class="whitespace-nowrap px-1.5 py-2">
                     <code
-                      class="cursor-pointer underline decoration-dotted"
-                      onclick={() => selectTaskId(t.task_id)}
+                      class="cursor-pointer underline decoration-dotted hover:text-[#38bdf8]"
+                      onclick={() => navigateToTask(t.task_id)}
                     >
                       {t.task_id}
                     </code>
@@ -334,8 +370,8 @@
                 <tr class="border-b border-[#334155]">
                   <td class="whitespace-nowrap px-1.5 py-2">
                     <code
-                      class="cursor-pointer underline decoration-dotted"
-                      onclick={() => selectTaskId(t.task_id)}
+                      class="cursor-pointer underline decoration-dotted hover:text-[#38bdf8]"
+                      onclick={() => navigateToTask(t.task_id)}
                     >
                       {t.task_id}
                     </code>
@@ -394,6 +430,7 @@
             <option value="">상태 유지</option>
             <option value="ACTIVE">ACTIVE</option>
             <option value="PENDING_BUY">PENDING_BUY</option>
+            <option value="PENDING_SELL">PENDING_SELL</option>
             <option value="CLOSED">CLOSED</option>
             <option value="CANCELLED">CANCELLED</option>
             <option value="INSUFFICIENT_BALANCE">INSUFFICIENT_BALANCE</option>
@@ -449,8 +486,8 @@
                   <td class="whitespace-nowrap px-1.5 py-2">{fmtKst(e.created_at)}</td>
                   <td class="whitespace-nowrap px-1.5 py-2">
                     <code
-                      class="cursor-pointer underline decoration-dotted"
-                      onclick={() => selectTaskId(e.task_id)}
+                      class="cursor-pointer underline decoration-dotted hover:text-[#38bdf8]"
+                      onclick={() => navigateToTask(e.task_id)}
                     >
                       {e.task_id}
                     </code>
