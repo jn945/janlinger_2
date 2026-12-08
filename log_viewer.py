@@ -112,11 +112,11 @@ def dashboard(_: bool = Depends(check_auth)):
 
 @app.get("/api/status", response_class=JSONResponse)
 def api_status(_: bool = Depends(check_auth)):
-    tasks = query_db("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 200")
-    events = query_db("SELECT * FROM order_events ORDER BY id DESC LIMIT 30")
+    tasks = query_db("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 500")
+    events = query_db("SELECT * FROM order_events ORDER BY id DESC LIMIT 100")
 
     active_tasks = sorted(
-        [t for t in tasks if t["status"] in ("ACTIVE", "PENDING_BUY")],
+        [t for t in tasks if t["status"] in ("ACTIVE", "PENDING_BUY", 'PENDING_SELL')],
         key=lambda t: (t.get("created_at") or "", t.get("task_id") or ""),
         reverse=True,
     )
