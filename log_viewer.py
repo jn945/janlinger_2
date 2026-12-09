@@ -15,6 +15,9 @@ from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
+from utils.upbit_api import get_krw_balance
+import httpx
+
 # 프로젝트 루트를 sys.path에 추가해 data/sqlite_crud.py import 지원
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -111,12 +114,12 @@ def dashboard(_: bool = Depends(check_auth)):
     return HTMLResponse("<h1>Frontend dist not found</h1>", status_code=404)
 
 @app.get("/api/status", response_class=JSONResponse)
-def api_status(_: bool = Depends(check_auth)):
+async def api_status(_: bool = Depends(check_auth)):
     tasks = query_db("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 500")
     events = query_db("SELECT * FROM order_events ORDER BY id DESC LIMIT 100")
 
     active_tasks = sorted(
-        [t for t in tasks if t["status"] in ("ACTIVE", "PENDING_BUY", 'PENDING_SELL')],
+        [t for t in tasks if t["status"] in ("ACTIVE", "PENDING_BUY", "PENDING_SELL")],
         key=lambda t: (t.get("created_at") or "", t.get("task_id") or ""),
         reverse=True,
     )
@@ -135,6 +138,14 @@ def api_status(_: bool = Depends(check_auth)):
     win_rate = (win_count / len(closed_tasks) * 100.0) if closed_tasks else 0.0
     active_invested = sum(float(t["buy_amount"] or 0.0) for t in active_tasks)
 
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            krw_balance = await get_krw_balance(client)
+        current_krw_balance = int(round(float(krw_balance), 0))
+    except Exception as e:
+        logger.warning(f"[잔고 조회 실패] /api/status: {e}")
+        current_krw_balance = None
+
     recent_logs = ""
     if os.path.exists(LOG_PATH):
         with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
@@ -149,6 +160,7 @@ def api_status(_: bool = Depends(check_auth)):
             "active_count": len(active_tasks),
             "active_invested_krw": round(active_invested, 0),
             "insufficient_count": insuff_count,
+            "current_krw_balance": current_krw_balance,
         },
         "markets": parse_latest_market_snapshots(),
         "active_tasks": active_tasks,
