@@ -16,7 +16,7 @@ services:
   log-viewer:
     build:
       context: .
-      dockerfile: Dockerfile.viewer
+      dockerfile: Dockerfile
     container_name: bb-log-viewer
     restart: unless-stopped
     env_file:
@@ -32,4 +32,6 @@ services:
       - LOG_VIEWER_PASS=${LOG_VIEWER_PASS}
     volumes:
       - ./log_viewer.py:/app/log_viewer.py:ro
+      - ./utils:/app/utils:ro
       - ./data:/app/data
+    command: ["uv","run","uvicorn", "log_viewer:app", "--host", "0.0.0.0", "--port", "18085"]

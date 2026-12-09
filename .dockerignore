@@ -14,3 +14,10 @@ __pycache__/
 .env.*
 .git/
 .gitignore
+
+# 프론트엔드 빌드/의존성 (1단계에서 별도 빌드/복사)
+frontend/node_modules/
+frontend/dist/
+
+# 데이터 폴더 (볼륨 마운트할 디렉터리라면 이미지에 포함하지 않도록)
+data/
