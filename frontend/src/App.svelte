@@ -118,6 +118,12 @@
   });
 
   let recentEvents = $derived((data?.recent_events || []) as any[]);
+  
+  let krwBalance = $derived(
+    data?.summary?.current_krw_balance != null
+      ? Number(data.summary.current_krw_balance)
+      : null
+  );
 
   async function loadTaskDetail() {
     const id = crudTaskId.trim();
@@ -235,9 +241,9 @@
         </div>
 
         <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
-          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">승률 / 청산 건수</div>
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">보유 KRW 잔고</div>
           <div class="text-[1.45rem] font-bold">
-            {s.win_rate}% ({s.win_count}/{s.closed_count}건)
+            {fmtNum(krwBalance)}원
           </div>
         </div>
 
