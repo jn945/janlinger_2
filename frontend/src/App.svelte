@@ -241,17 +241,21 @@
         </div>
 
         <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
-          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">보유 KRW 잔고</div>
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">재고 자산 (ACTIVE Position)</div>
           <div class="text-[1.45rem] font-bold">
-            {fmtNum(krwBalance)}원
+            {s.active_count} EA ({fmtNum(s.active_invested_krw)}원)
           </div>
         </div>
-
+          
         <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
-          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">활성·대기 포지션 (투자원금)</div>
-          <div class="text-[1.45rem] font-bold">
-            {s.active_count}건 ({fmtNum(s.active_invested_krw)}원)
-          </div>
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">SVC EA (주문 가능 KRW)</div>
+          {#if krwBalance === null}
+            <div class="text-[1.45rem] font-bold">-</div>
+          {:else}
+            <div class="text-[1.45rem] font-bold">
+              {Math.round(krwBalance/20000)} Unit ({fmtNum(krwBalance)}원)
+            </div>
+          {/if}
         </div>
 
         <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
@@ -295,7 +299,7 @@
 
       <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
         <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
-          <span>🟢 활성 & 대기 중 Task (매도 감시 대상 · 생성시각 최신순 · ID 클릭 시 상세 페이지 이동)</span>
+          <span>🟢 Stocks (Active 매도 감시 대상 · 생성시각 최신순 · ID 클릭 시 상세 페이지 이동)</span>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full border-collapse text-left text-[0.84rem]">
