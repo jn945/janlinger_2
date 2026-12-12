@@ -248,12 +248,12 @@
         </div>
           
         <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
-          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">SVC EA (주문 가능 KRW)</div>
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">SVC Unit (주문 가능 KRW)</div>
           {#if krwBalance === null}
             <div class="text-[1.45rem] font-bold">-</div>
           {:else}
             <div class="text-[1.45rem] font-bold">
-              {Math.round(krwBalance/20000)} Unit ({fmtNum(krwBalance)}원)
+              {Math.round(krwBalance/20000)} EA ({fmtNum(krwBalance)}원)
             </div>
           {/if}
         </div>
@@ -358,7 +358,7 @@
 
       <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
         <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
-          <span>💰 최근 청산 완료 내역 (CLOSED · 청산시각 최신순)</span>
+          <span>💰 최근 청산 완료 내역 20개 (CLOSED · 청산시각 최신순)</span>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full border-collapse text-left text-[0.84rem]">
@@ -393,8 +393,8 @@
                   <td class="whitespace-nowrap px-1.5 py-2">
                     {fmtNum(t.buy_price)} → <b>{fmtNum(t.sell_price)}원</b>
                   </td>
-                  <td class="whitespace-nowrap px-1.5 py-2 font-bold {cls}">
-                    {pnl >= 0 ? '+' : ''}{fmtNum(pnl)}원
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold text-right pr-10 {cls}">
+                    {pnl >= 0 ? '+' : ''}{Number(pnl).toFixed(0)} 원
                   </td>
                   <td class="whitespace-nowrap px-1.5 py-2 {cls}">
                     {t.pnl_pct != null
