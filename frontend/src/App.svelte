@@ -40,15 +40,24 @@
     }
     pathname = '/';
   }
+  const toNum = (v: unknown): number | null => {
+    if (v == null || v === '') return null;
+    const cleaned = String(v).replace(/,/g, '').trim();
+    if (!cleaned) return null;
+    const n = Number(cleaned);
+    return Number.isNaN(n) ? null : n;
+  };
 
   const fmtNum = (v: unknown) =>
-    v == null || Number.isNaN(Number(v)) ? '-' : Number(v).toLocaleString('ko-KR');
-
+  {
+    const n = toNum(v);
+    return n === null ? '-' : n.toLocaleString('ko-KR');
+  };
   const fmtSigma = (v: unknown) =>
-    v == null || Number.isNaN(Number(v))
-      ? '-'
-      : `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}σ`;
-
+  {
+    const n = toNum(v);
+    return n === null ? '-' : `${n >= 0 ? '+' : ''}${n.toFixed(2)}σ`;
+  };
   const fmtPct = (pct: number | null) => {
     if (pct === null || Number.isNaN(pct)) return '-';
     const sign = pct > 0 ? '+' : '';
@@ -76,11 +85,10 @@
     return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second}`;
   };
 
-  const getSignedColor = (value: number | null | undefined): string => {
-    if (value === null || value === undefined || Number.isNaN(Number(value))) {
-      return '#94a3b8';
-    }
-    return Number(value) >= 0 ? '#22c55e' : '#ef4444';
+  const getSignedColor = (value: unknown): string => {
+    const n = toNum(value);
+    if (n === null) return '#94a3b8';
+    return n >= 0 ? '#22c55e' : '#ef4444';
   };
 
   const parseTs = (v: unknown) => {
@@ -118,8 +126,8 @@
   let priceByMarket = $derived.by(() => {
     const map: Record<string, number> = {};
     for (const m of markets) {
-      const p = Number(m?.price);
-      if (m?.market && !Number.isNaN(p) && p > 0) {
+      const p = toNum(m?.price);
+      if (m?.market && p !== null && p > 0) {
         map[m.market] = p;
       }
     }
@@ -127,8 +135,8 @@
   });
 
   function getCurrentPrice(row: any): number | null {
-    const direct = Number(row?.current_price ?? priceByMarket[row?.market]);
-    if (!Number.isNaN(direct) && direct > 0) return direct;
+    const direct = toNum(row?.current_price) ?? toNum(priceByMarket[row?.market]);
+    if (direct !== null && direct > 0) return direct;
 
     // 표기 형식 차이('KRW-ETH' vs 'ETH') 대비 fallback
     const target = String(row?.market ?? '').replace(/^KRW-/, '').trim().toUpperCase();
@@ -142,7 +150,7 @@
   }
 
   function calcDiffPct(row: any): number | null {
-    const basePrice = Number(row?.buy_price ?? row?.target_buy_price);
+    const basePrice = toNum(row?.buy_price ?? row?.target_buy_price);
     const currentPrice = getCurrentPrice(row);
 
     if (!basePrice || basePrice <= 0 || !currentPrice || currentPrice <= 0) {
