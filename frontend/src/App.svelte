@@ -156,8 +156,11 @@
     if (!basePrice || basePrice <= 0 || !currentPrice || currentPrice <= 0) {
       return null;
     }
+    // Fixed 0.005 
+    const netCurrent = currentPrice * (1 - 0.0005);
+    const grossBase = basePrice * (1 + 0.0005);
 
-    return ((currentPrice - basePrice) / basePrice) * 100;
+    return ((netCurrent - grossBase) / grossBase) * 100;
   }
 
   let activeTasks = $derived.by(() => {
