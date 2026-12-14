@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte';
-  
+    import { fmtNum, fmtSigma, fmtKst } from '../lib/format';
     let {
       taskId,
       fallbackEvents = [],
@@ -15,34 +15,7 @@
     let errorMsg = $state('');
     let task: any = $state(null);
     let rawEvents: any[] = $state([]);
-  
-    const fmtNum = (v: unknown) =>
-      v == null ? '-' : Number(v).toLocaleString('ko-KR');
-  
-    const fmtSigma = (v: unknown) =>
-      v == null ? '-' : `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}σ`;
-  
-    const fmtKst = (v: unknown) => {
-      if (!v) return '-';
-      const s = String(v).trim();
-      const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(s);
-      const iso = hasTz ? s : `${s.replace(' ', 'T')}Z`;
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) return s.slice(0, 19).replace('T', ' ');
-      const parts = new Intl.DateTimeFormat('sv-SE', {
-        timeZone: 'Asia/Seoul',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      }).formatToParts(d);
-      const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-      return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second}`;
-    };
-  
+    
     const parseTs = (v: unknown) => {
       if (!v) return 0;
       const s = String(v).trim();
