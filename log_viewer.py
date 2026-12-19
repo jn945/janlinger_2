@@ -17,6 +17,8 @@ from fastapi.responses import FileResponse
 
 from utils.upbit_api import get_krw_balance
 import httpx
+ 
+from contextlib import closing
 
 # 프로젝트 루트를 sys.path에 추가해 data/sqlite_crud.py import 지원
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -76,6 +78,16 @@ def query_db(sql: str, params: tuple = ()) -> list[dict]:
         rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+def query_db_one(sql: str, params: tuple = ()) -> dict | None:
+    if not os.path.exists(DB_PATH):
+        logger.warning(f"[DB 없음] query_db_one skipped: {DB_PATH}")
+        return None
+    uri = f"file:{DB_PATH}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        row = conn.execute(sql, params).fetchone()
+        return dict(row) if row is not None else None
 
 def parse_latest_market_snapshots(max_lines: int = 200) -> dict:
     """로그 끝부분에서 마켓별 최신 1분봉 스냅샷 파싱"""
@@ -115,28 +127,59 @@ def dashboard(_: bool = Depends(check_auth)):
 
 @app.get("/api/status", response_class=JSONResponse)
 async def api_status(_: bool = Depends(check_auth)):
-    tasks = query_db("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 500")
+    db_exists = os.path.exists(DB_PATH)
+
+    summary_row = query_db_one(
+        """
+        SELECT
+            COALESCE(SUM(
+                CASE WHEN status = 'CLOSED' 
+                     THEN COALESCE(pnl_krw, 0.0) 
+                     ELSE 0.0 END), 0.0) AS total_pnl_krw,
+            COALESCE(SUM(
+                CASE WHEN status = 'CLOSED'
+                     THEN 1 
+                    ELSE 0 END), 0) AS closed_count,
+            COALESCE(SUM(
+                CASE WHEN status IN ('ACTIVE', 'PENDING_BUY', 'PENDING_SELL', 'CLOSING') 
+                     THEN 1 
+                     ELSE 0 END), 0) AS active_count,
+            COALESCE(SUM(
+                CASE WHEN status IN ('ACTIVE', 'PENDING_BUY', 'PENDING_SELL', 'CLOSING') 
+                     THEN COALESCE(buy_amount, 0.0) 
+                     ELSE 0.0 END), 0.0) AS active_invested_krw,
+            COALESCE(SUM(
+                CASE WHEN status = 'INSUFFICIENT_BALANCE' 
+                     THEN 1 
+                     ELSE 0 END), 0) AS insufficient_count
+        FROM tasks
+        """
+    ) or {}
+
+    total_pnl = float(summary_row.get("total_pnl_krw") or 0.0)
+    closed_count = int(summary_row.get("closed_count") or 0)
+    active_count = int(summary_row.get("active_count") or 0)
+    active_invested = float(summary_row.get("active_invested_krw") or 0.0)
+    insuff_count = int(summary_row.get("insufficient_count") or 0)
+
+    active_tasks = query_db(
+        """
+        SELECT *
+        FROM tasks
+        WHERE status IN ('ACTIVE', 'PENDING_BUY', 'PENDING_SELL', 'CLOSING')
+        ORDER BY created_at DESC
+        """
+    )
+    closed_tasks = query_db(
+        """
+        SELECT *
+        FROM tasks
+        WHERE status = 'CLOSED'
+        ORDER BY COALESCE(sold_at, updated_at, created_at) DESC
+        LIMIT 20
+        """
+    )
     events = query_db("SELECT * FROM order_events ORDER BY id DESC LIMIT 100")
-
-    active_tasks = sorted(
-        [t for t in tasks if t["status"] in ("ACTIVE", "PENDING_BUY", "PENDING_SELL")],
-        key=lambda t: (t.get("created_at") or "", t.get("task_id") or ""),
-        reverse=True,
-    )
-    closed_tasks = sorted(
-        [t for t in tasks if t["status"] == "CLOSED"],
-        key=lambda t: (
-            t.get("sold_at") or t.get("updated_at") or t.get("created_at") or "",
-            t.get("task_id") or "",
-        ),
-        reverse=True,
-    )
-    insuff_count = sum(1 for t in tasks if t["status"] == "INSUFFICIENT_BALANCE")
-
-    total_pnl = sum(float(t["pnl_krw"] or 0.0) for t in closed_tasks)
-    win_count = sum(1 for t in closed_tasks if (t["pnl_krw"] or 0) > 0)
-    win_rate = (win_count / len(closed_tasks) * 100.0) if closed_tasks else 0.0
-    active_invested = sum(float(t["buy_amount"] or 0.0) for t in active_tasks)
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -152,19 +195,18 @@ async def api_status(_: bool = Depends(check_auth)):
             recent_logs = "".join(deque(f, maxlen=80))
 
     return {
+        "db_exists": db_exists,
         "summary": {
             "total_pnl_krw": round(total_pnl, 0),
-            "closed_count": len(closed_tasks),
-            "win_count": win_count,
-            "win_rate": round(win_rate, 1),
-            "active_count": len(active_tasks),
+            "closed_count": closed_count,
+            "active_count": active_count,
             "active_invested_krw": round(active_invested, 0),
             "insufficient_count": insuff_count,
             "current_krw_balance": current_krw_balance,
         },
         "markets": parse_latest_market_snapshots(),
         "active_tasks": active_tasks,
-        "closed_tasks": closed_tasks[:20],
+        "closed_tasks": closed_tasks,
         "recent_events": events,
         "recent_logs": recent_logs,
     }
