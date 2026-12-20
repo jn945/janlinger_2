@@ -129,7 +129,7 @@ async def monitor_and_reprice_sell(
                         f"• 매수가 / 매도가: {buy_price:,.0f}원 → <b>{sell_price:,.0f}원</b>\n"
                         f"• 실질손익(수수료반영): <b>{pnl_krw:+,.2f}원 ({pnl_pct:+.2f}%)</b>"
                     )
-                    await send_telegram(client, msg)
+                    await send_telegram(client, msg,category="fill")
                     return
 
                 if state == "cancel":
@@ -300,7 +300,7 @@ async def monitor_and_reprice_buy(
                         f"• 체결가: <b>{avg_price:,.0f}원</b>\n"
                         f"• 체결수량: {executed_vol:.6f} (투입 {actual_amount:,.0f}원, 수수료 {buy_fee_krw:,.1f}원)"
                     )
-                    await send_telegram(client, msg)
+                    await send_telegram(client, msg, category="fill")
                     return
 
                 if state == "cancel":
@@ -468,7 +468,7 @@ async def handle_lower_break(client: httpx.AsyncClient, store: TaskStore, market
                 f"• 목표 매수가: {target_price:,.0f}원\n"
                 f"• 보유 KRW: {krw_bal:,.0f}원 / 필요: {required_krw:,.0f}원"
             )
-            await send_telegram(client, msg)
+            await send_telegram(client, msg, category="order")
             return
 
         qty = ORDER_AMOUNT_KRW / target_price
@@ -503,7 +503,7 @@ async def handle_lower_break(client: httpx.AsyncClient, store: TaskStore, market
             f"• 현재가 / 매수호가: {price:,.0f}원 / <b>{target_price:,.0f}원</b>\n"
             f"• 주문금액: {ORDER_AMOUNT_KRW:,.0f}원 | UUID: <code>{order_uuid}</code>"
         )
-        await send_telegram(client, msg)
+        await send_telegram(client, msg, category="order")
 
         asyncio.create_task(
             monitor_and_reprice_buy(client, store, task_id, market, order_uuid, sigma, target_price, qty)
@@ -526,7 +526,7 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
                 f"• 현재 시그마: <b>{sigma:+.2f}σ</b>\n"
                 f"• 활성 매수 Task 없음 (매도 스킵)"
             )
-            await send_telegram(client, msg)
+            await send_telegram(client, msg, category="order")
             return
 
         task_id = target_task["task_id"]
@@ -555,7 +555,7 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
                 f"• 매도 예상가(+3σ): <b>{sell_price:,.0f}원</b>\n"
                 f"• 사유: 매도 시 손실 발생 구간이므로 <code>ACTIVE</code> 상태 유지"
             )
-            await send_telegram(client, msg)
+            await send_telegram(client, msg,category="order")
             return
 
         order_res = await place_limit_order(client, market, "ask", sell_price, sell_qty)
@@ -585,7 +585,7 @@ async def handle_upper_break(client: httpx.AsyncClient, store: TaskStore, market
             f"• 매수가 / 매도호가: {buy_price:,.0f}원 → <b>{sell_price:,.0f}원</b>\n"
             f"• 수량: {sell_qty:.6f} | UUID: <code>{order_uuid}</code>"
         )
-        await send_telegram(client, msg)
+        await send_telegram(client, msg, category="order")
 
         asyncio.create_task(
             monitor_and_reprice_sell(client, store, target_task, order_uuid, sigma, sell_price, sell_qty)

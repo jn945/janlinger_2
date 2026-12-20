@@ -263,12 +263,12 @@
         </div>
           
         <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
-          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">SVC Unit (주문 가능 KRW)</div>
+          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">SVC Unit (주문 가능 KRW | 40)</div>
           {#if krwBalance === null}
             <div class="text-[1.45rem] font-bold">-</div>
           {:else}
             <div class="text-[1.45rem] font-bold">
-              {Math.trunc(krwBalance / 20000)} EA ({fmtNum(krwBalance)}원)
+              {Math.trunc(krwBalance / 40000)} EA ({fmtNum(krwBalance)}원)
             </div>
           {/if}
         </div>
