@@ -1,45 +1,61 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
   import TaskDetailView from './components/TaskDetailView.svelte';
+  import ProfitDetailView from './components/ProfitDetailView.svelte';
   import { toNum, fmtNum, fmtSigma, fmtPct, getSignedColor, fmtKst } from './lib/format';
+  import { type ViewMode, parseTaskIdFromPath, readLocationState, navigateTo } from './lib/navigation';
+
+  const SVC_UNIT_KRW = 40_000;
+  const POLL_INTERVAL_MS = 5_000;
+  const FEE_RATE = 0.0005;
 
   let data: any = $state(null);
   let lastSync = $state('동기화 중...');
-  let pathname = $state(typeof window !== 'undefined' ? window.location.pathname : '/');
+  let pathname = $state('/');
+  let activeView = $state<ViewMode>('dashboard');
 
   let crudTaskId = $state('');
   let crudStatus = $state('');
   let crudNote = $state('');
   let crudForce = $state(false);
+  let crudBusy = $state(false);
   let crudResult = $state('Task ID를 입력하고 [조회]를 누르거나 표의 Task ID를 클릭하세요.');
 
   let logBoxEl: HTMLPreElement | null = $state(null);
-  let timer: ReturnType<typeof setInterval> | null = null;
-
-  const parseTaskIdFromPath = (path: string): string | null => {
-    const trimmed = path.replace(/^\/+|\/+$/g, '');
-    if (!trimmed || trimmed === '12345') return null;
-    if (trimmed.startsWith('api/')) return null;
-    return decodeURIComponent(trimmed.split('/')[0]);
-  };
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let activeFetchController: AbortController | null = null;
+  let isRefreshing = false;
 
   let activeTaskId = $derived(parseTaskIdFromPath(pathname));
+
+  function applyNavigation(opts: { path?: string; view?: ViewMode; mode?: 'push' | 'replace' }) {
+    const state = navigateTo(opts);
+    pathname = state.pathname;
+    activeView = state.view;
+  }
+
+  function syncLocationState() {
+    const state = readLocationState();
+    pathname = state.pathname;
+    activeView = state.view;
+  }
+
+  function openProfitView() {
+    applyNavigation({ path: '/', view: 'profit', mode: 'push' });
+  }
+
+  function openHoldingsView() {
+    applyNavigation({ path: '/', view: 'holdings', mode: 'push' });
+  }
 
   function navigateToTask(id: string) {
     if (!id) return;
     crudTaskId = id;
-    const nextPath = `/${encodeURIComponent(id)}`;
-    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
-      window.history.pushState({}, '', nextPath);
-    }
-    pathname = nextPath;
+    applyNavigation({ path: `/${encodeURIComponent(id)}`, view: 'dashboard', mode: 'push' });
   }
 
   function navigateHome() {
-    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
-      window.history.pushState({}, '', '/');
-    }
-    pathname = '/';
+    applyNavigation({ path: '/', view: 'dashboard', mode: 'push' });
   }
 
   const parseTs = (v: unknown) => {
@@ -73,44 +89,37 @@
 
   let markets = $derived(Object.values(data?.markets || {}) as any[]);
 
-  // 마켓별 현재가 맵 생성 (예: { 'KRW-ETH': 4200000, 'KRW-SOL': 250000 })
   let priceByMarket = $derived.by(() => {
-    const map: Record<string, number> = {};
+    const exact: Record<string, number> = {};
+    const normalized: Record<string, number> = {};
     for (const m of markets) {
       const p = toNum(m?.price);
       if (m?.market && p !== null && p > 0) {
-        map[m.market] = p;
+        exact[m.market] = p;
+        const norm = String(m.market).replace(/^KRW-/, '').trim().toUpperCase();
+        if (norm) normalized[norm] = p;
       }
     }
-    return map;
+    return { exact, normalized };
   });
 
   function getCurrentPrice(row: any): number | null {
-    const direct = toNum(row?.current_price) ?? toNum(priceByMarket[row?.market]);
+    const direct = toNum(row?.current_price) ?? toNum(priceByMarket.exact[row?.market]);
     if (direct !== null && direct > 0) return direct;
 
-    // 표기 형식 차이('KRW-ETH' vs 'ETH') 대비 fallback
     const target = String(row?.market ?? '').replace(/^KRW-/, '').trim().toUpperCase();
     if (!target) return null;
-    for (const [k, v] of Object.entries(priceByMarket)) {
-      if (k.replace(/^KRW-/, '').trim().toUpperCase() === target && v > 0) {
-        return v;
-      }
-    }
-    return null;
+    const fallback = toNum(priceByMarket.normalized[target]);
+    return fallback !== null && fallback > 0 ? fallback : null;
   }
 
   function calcDiffPct(row: any): number | null {
     const basePrice = toNum(row?.buy_price ?? row?.target_buy_price);
     const currentPrice = getCurrentPrice(row);
+    if (!basePrice || basePrice <= 0 || !currentPrice || currentPrice <= 0) return null;
 
-    if (!basePrice || basePrice <= 0 || !currentPrice || currentPrice <= 0) {
-      return null;
-    }
-    // Fixed 0.005 
-    const netCurrent = currentPrice * (1 - 0.0005);
-    const grossBase = basePrice * (1 + 0.0005);
-
+    const netCurrent = currentPrice * (1 - FEE_RATE);
+    const grossBase = basePrice * (1 + FEE_RATE);
     return ((netCurrent - grossBase) / grossBase) * 100;
   }
 
@@ -133,12 +142,20 @@
   });
 
   let recentEvents = $derived((data?.recent_events || []) as any[]);
-  
-  let krwBalance = $derived(
-    data?.summary?.current_krw_balance != null
-      ? Number(data.summary.current_krw_balance)
-      : null
-  );
+  let krwBalance = $derived(toNum(data?.summary?.current_krw_balance));
+  let totalPnlKrw = $derived(toNum(data?.summary?.total_pnl_krw) ?? 0);
+
+  async function requestJson(url: string, init?: RequestInit) {
+    const res = await fetch(url, init);
+    const text = await res.text();
+    let body: any = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = { raw: text };
+    }
+    return { ok: res.ok, status: res.status, body };
+  }
 
   async function loadTaskDetail() {
     const id = crudTaskId.trim();
@@ -146,16 +163,16 @@
       crudResult = 'task_id를 입력하세요.';
       return;
     }
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`);
-    const body = await res.json();
-    if (!res.ok) {
-      crudResult = JSON.stringify(body, null, 2);
-      return;
+    crudBusy = true;
+    try {
+      const { ok, status, body } = await requestJson(`/api/tasks/${encodeURIComponent(id)}`);
+      if (ok && body?.task?.note != null) crudNote = body.task.note;
+      crudResult = JSON.stringify(ok ? body : { status, ...body }, null, 2);
+    } catch (err) {
+      crudResult = `조회 오류: ${(err as Error).message}`;
+    } finally {
+      crudBusy = false;
     }
-    if (body.task && body.task.note != null) {
-      crudNote = body.task.note;
-    }
-    crudResult = JSON.stringify(body, null, 2);
   }
 
   async function updateTask() {
@@ -164,17 +181,22 @@
       crudResult = '수정할 task_id를 입력하세요.';
       return;
     }
-    const payload: Record<string, unknown> = { note: crudNote };
-    if (crudStatus) payload.status = crudStatus;
-
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const body = await res.json();
-    crudResult = JSON.stringify(body, null, 2);
-    if (res.ok) await refresh();
+    crudBusy = true;
+    try {
+      const payload: Record<string, unknown> = { note: crudNote };
+      if (crudStatus) payload.status = crudStatus;
+      const { ok, status, body } = await requestJson(`/api/tasks/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      crudResult = JSON.stringify(ok ? body : { status, ...body }, null, 2);
+      if (ok) await refresh(true);
+    } catch (err) {
+      crudResult = `수정 오류: ${(err as Error).message}`;
+    } finally {
+      crudBusy = false;
+    }
   }
 
   async function deleteTask() {
@@ -184,23 +206,35 @@
       return;
     }
     if (!confirm(`정말 [${id}] Task를 삭제하시겠습니까? (force=${crudForce})`)) return;
-
-    const res = await fetch(
-      `/api/tasks/${encodeURIComponent(id)}?force=${crudForce}&delete_events=true`,
-      { method: 'DELETE' }
-    );
-    const body = await res.json();
-    crudResult = JSON.stringify(body, null, 2);
-    if (res.ok) await refresh();
+    crudBusy = true;
+    try {
+      const { ok, status, body } = await requestJson(
+        `/api/tasks/${encodeURIComponent(id)}?force=${crudForce}&delete_events=true`,
+        { method: 'DELETE' }
+      );
+      crudResult = JSON.stringify(ok ? body : { status, ...body }, null, 2);
+      if (ok) await refresh(true);
+    } catch (err) {
+      crudResult = `삭제 오류: ${(err as Error).message}`;
+    } finally {
+      crudBusy = false;
+    }
   }
 
-  async function refresh() {
+  async function refresh(force = false) {
+    if (isRefreshing && !force) return;
+    isRefreshing = true;
+
+    activeFetchController?.abort();
+    const controller = new AbortController();
+    activeFetchController = controller;
+
     try {
       const wasAtBottom = logBoxEl
         ? logBoxEl.scrollHeight - logBoxEl.scrollTop <= logBoxEl.clientHeight + 30
         : true;
 
-      const res = await fetch('/api/status');
+      const res = await fetch('/api/status', { signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       data = await res.json();
       lastSync = `갱신: ${new Date().toLocaleTimeString('ko-KR')}`;
@@ -210,65 +244,93 @@
         logBoxEl.scrollTop = logBoxEl.scrollHeight;
       }
     } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
       lastSync = `오류: ${(err as Error).message}`;
+    } finally {
+      if (activeFetchController === controller) {
+        activeFetchController = null;
+      }
+      isRefreshing = false;
     }
   }
 
-  const handlePopState = () => {
-    pathname = window.location.pathname;
-  };
-
   onMount(() => {
-    window.addEventListener('popstate', handlePopState);
-    refresh();
-    timer = setInterval(refresh, 5000);
+    syncLocationState();
+    window.addEventListener('popstate', syncLocationState);
+    refresh(true);
+    pollTimer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        refresh(false);
+      }
+    }, POLL_INTERVAL_MS);
   });
 
   onDestroy(() => {
-    window.removeEventListener('popstate', handlePopState);
-    if (timer) clearInterval(timer);
+    window.removeEventListener('popstate', syncLocationState);
+    activeFetchController?.abort();
+    if (pollTimer) clearInterval(pollTimer);
   });
 </script>
 
 <div class="min-h-screen bg-[#0f172a] p-4 text-[#f1f5f9]">
   <div class="mx-auto max-w-[1280px] space-y-4">
-    <header class="flex flex-wrap items-center justify-between gap-2">
-      <h1 class="m-0 cursor-pointer text-xl font-bold" onclick={navigateHome} > 📊 SigmaTrader (±3.0σ) 실시간 현황판 </h1>
+    <!-- 상시 고정 헤더 -->
+    <header class="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2 bg-[#0f172a]/95 py-1 backdrop-blur">
+      <button
+        type="button"
+        onclick={navigateHome}
+        class="m-0 cursor-pointer bg-transparent p-0 text-left text-xl font-bold text-[#f1f5f9] hover:text-[#38bdf8]"
+      >
+        📊 SigmaTrader (±3.0σ) 실시간 현황판
+      </button>
       <span class="rounded-full border border-[#0284c7] bg-[#0284c7]/20 px-2.5 py-1 text-xs text-[#38bdf8]">
         {lastSync}
       </span>
     </header>
 
-    {#if activeTaskId}
-      <TaskDetailView
-        taskId={activeTaskId}
-        fallbackEvents={recentEvents}
-        onBack={navigateHome}
-      />
-    {:else if data?.summary}
+    <!-- 상시 고정 4개 요약 카드 -->
+    {#if data?.summary}
       {@const s = data.summary}
-      <section class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
-          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">누적 실현손익 (CLOSED)</div>
-          <div class="text-[1.45rem] font-bold {s.total_pnl_krw >= 0 ? 'text-[#22c55e]' : 'text-[#ef4444]'}">
-            {s.total_pnl_krw >= 0 ? '+' : ''}{fmtNum(s.total_pnl_krw)}원
+      <section class="sticky top-11 z-20 grid grid-cols-1 gap-3 bg-[#0f172a]/95 py-1 backdrop-blur sm:grid-cols-2 lg:grid-cols-4">
+        <button
+          type="button"
+          onclick={openProfitView}
+          class="cursor-pointer rounded-[10px] border bg-[#1e293b] p-3.5 text-left transition hover:border-[#38bdf8] {activeView === 'profit'
+            ? 'border-[#38bdf8] ring-1 ring-[#38bdf8]/40'
+            : 'border-[#334155]'}"
+        >
+          <div class="mb-1.5 flex items-center justify-between text-[0.82rem] text-[#94a3b8]">
+            <span>누적 실현손익 (CLOSED)</span>
+            <span class="text-[11px] text-[#38bdf8]">상세 →</span>
           </div>
-        </div>
+          <div class="text-[1.45rem] font-bold {totalPnlKrw >= 0 ? 'text-[#22c55e]' : 'text-[#ef4444]'}">
+            {totalPnlKrw >= 0 ? '+' : ''}{fmtNum(totalPnlKrw)}원
+          </div>
+        </button>
 
-        <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
-          <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">재고 자산 (ACTIVE Position)</div>
-          <div class="text-[1.45rem] font-bold">
+        <button
+          type="button"
+          onclick={openHoldingsView}
+          class="cursor-pointer rounded-[10px] border bg-[#1e293b] p-3.5 text-left transition hover:border-[#38bdf8] {activeView === 'holdings'
+            ? 'border-[#38bdf8] ring-1 ring-[#38bdf8]/40'
+            : 'border-[#334155]'}"
+        >
+          <div class="mb-1.5 flex items-center justify-between text-[0.82rem] text-[#94a3b8]">
+            <span>재고 자산 (ACTIVE Position)</span>
+            <span class="text-[11px] text-[#38bdf8]">상세 →</span>
+          </div>
+          <div class="text-[1.45rem] font-bold text-[#f1f5f9]">
             {s.active_count} EA ({fmtNum(s.active_invested_krw)}원)
           </div>
-        </div>
-          
+        </button>
+
         <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
           <div class="mb-1.5 text-[0.82rem] text-[#94a3b8]">SVC Unit (주문 가능 KRW | 40)</div>
           {#if krwBalance === null}
             <div class="text-[1.45rem] font-bold">-</div>
           {:else}
             <div class="text-[1.45rem] font-bold">
-              {Math.trunc(krwBalance / 40000)} EA ({fmtNum(krwBalance)}원)
+              {Math.trunc(krwBalance / SVC_UNIT_KRW)} EA ({fmtNum(krwBalance)}원)
             </div>
           {/if}
         </div>
@@ -280,7 +342,85 @@
           </div>
         </div>
       </section>
+    {/if}
 
+    <!-- 본문 스위칭 영역 -->
+    {#if activeView === 'profit'}
+      <ProfitDetailView
+        closedTasks={closedTasks}
+        onBack={() => applyNavigation({ path: '/', view: 'dashboard', mode: 'replace' })}
+        onSelectTask={(id) => navigateToTask(id)}
+      />
+    {:else if activeTaskId}
+      <TaskDetailView
+        taskId={activeTaskId}
+        fallbackEvents={recentEvents}
+        onBack={navigateHome}
+      />
+    {:else if activeView === 'holdings'}
+      <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="text-[0.95rem] font-bold">📦 재고 자산 상세 (ACTIVE Positions)</div>
+          <button
+            type="button"
+            onclick={navigateHome}
+            class="cursor-pointer rounded-[6px] border border-[#334155] bg-[#0f172a] px-2.5 py-1 text-xs font-semibold text-[#cbd5e1] hover:border-[#38bdf8]"
+          >
+            ← 현황판으로 복귀
+          </button>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-left text-[0.84rem]">
+            <thead>
+              <tr class="border-b border-[#334155] text-[#94a3b8]">
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">Task ID</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">마켓</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">현재가</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">현재가 대비(%)</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">매수가</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">수량</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">투자원금</th>
+                <th class="whitespace-nowrap px-1.5 py-2 font-semibold">생성시각(KST)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each activeTasks as t (t.task_id)}
+                {@const cur = getCurrentPrice(t)}
+                {@const diffPct = calcDiffPct(t)}
+                {@const color = getSignedColor(diffPct)}
+                <tr class="border-b border-[#334155]">
+                  <td class="whitespace-nowrap px-1.5 py-2">
+                    <button
+                      type="button"
+                      class="cursor-pointer bg-transparent p-0 font-mono text-inherit underline decoration-dotted hover:text-[#38bdf8]"
+                      onclick={() => navigateToTask(t.task_id)}
+                    >
+                      {t.task_id}
+                    </button>
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold">{t.market}</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{cur ? `${fmtNum(cur)}원` : '-'}</td>
+                  <td class="whitespace-nowrap px-1.5 py-2 font-bold" style="color: {color};">
+                    {fmtPct(diffPct)}
+                  </td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{fmtNum(t.buy_price ?? t.target_buy_price)}원</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{t.buy_qty ? Number(t.buy_qty).toFixed(6) : '-'}</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{fmtNum(t.buy_amount)}원</td>
+                  <td class="whitespace-nowrap px-1.5 py-2">{fmtKst(t.created_at)}</td>
+                </tr>
+              {:else}
+                <tr>
+                  <td colspan="8" class="px-1.5 py-4 text-center text-[#94a3b8]">
+                    현재 보유 중인 ACTIVE 포지션이 없습니다.
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {:else if data?.summary}
       <section class="grid grid-cols-1 gap-3 md:grid-cols-2">
         {#if markets.length === 0}
           <div class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
@@ -336,12 +476,13 @@
                 {@const color = getSignedColor(diffPct)}
                 <tr class="border-b border-[#334155]">
                   <td class="whitespace-nowrap px-1.5 py-2">
-                    <code
-                      class="cursor-pointer underline decoration-dotted hover:text-[#38bdf8]"
+                    <button
+                      type="button"
+                      class="cursor-pointer bg-transparent p-0 font-mono text-inherit underline decoration-dotted hover:text-[#38bdf8]"
                       onclick={() => navigateToTask(t.task_id)}
                     >
                       {t.task_id}
-                    </code>
+                    </button>
                   </td>
                   <td class="whitespace-nowrap px-1.5 py-2 font-bold">{t.market}</td>
                   <td class="whitespace-nowrap px-1.5 py-2">
@@ -392,16 +533,17 @@
             </thead>
             <tbody>
               {#each closedTasks as t (t.task_id)}
-                {@const pnl = Number(t.pnl_krw || 0)}
+                {@const pnl = toNum(t.pnl_krw) ?? 0}
                 {@const cls = pnl >= 0 ? 'text-[#22c55e]' : 'text-[#ef4444]'}
                 <tr class="border-b border-[#334155]">
                   <td class="whitespace-nowrap px-1.5 py-2">
-                    <code
-                      class="cursor-pointer underline decoration-dotted hover:text-[#38bdf8]"
+                    <button
+                      type="button"
+                      class="cursor-pointer bg-transparent p-0 font-mono text-inherit underline decoration-dotted hover:text-[#38bdf8]"
                       onclick={() => navigateToTask(t.task_id)}
                     >
                       {t.task_id}
-                    </code>
+                    </button>
                   </td>
                   <td class="whitespace-nowrap px-1.5 py-2 font-bold">{t.market}</td>
                   <td class="whitespace-nowrap px-1.5 py-2">
@@ -410,12 +552,12 @@
                   <td class="whitespace-nowrap px-1.5 py-2">
                     {fmtNum(t.buy_price)} → <b>{fmtNum(t.sell_price)}원</b>
                   </td>
-                  <td class="whitespace-nowrap px-1.5 py-2 font-bold text-right pr-10 {cls}">
-                    {pnl >= 0 ? '+' : ''}{Number(pnl).toFixed(0)} 원
+                  <td class="whitespace-nowrap px-1.5 py-2 pr-10 text-right font-bold {cls}">
+                    {pnl >= 0 ? '+' : ''}{fmtNum(pnl)} 원
                   </td>
                   <td class="whitespace-nowrap px-1.5 py-2 {cls}">
                     {t.pnl_pct != null
-                      ? `${t.pnl_pct >= 0 ? '+' : ''}${Number(t.pnl_pct).toFixed(2)}%`
+                      ? `${Number(t.pnl_pct) >= 0 ? '+' : ''}${Number(t.pnl_pct).toFixed(2)}%`
                       : '-'}
                   </td>
                   <td class="whitespace-nowrap px-1.5 py-2">{fmtKst(t.sold_at)}</td>
@@ -445,8 +587,9 @@
           />
           <button
             type="button"
+            disabled={crudBusy}
             onclick={loadTaskDetail}
-            class="cursor-pointer rounded-[6px] border border-[#0284c7] bg-[#0284c7] px-2.5 py-[7px] text-[0.84rem] font-semibold text-white hover:border-[#38bdf8]"
+            class="cursor-pointer rounded-[6px] border border-[#0284c7] bg-[#0284c7] px-2.5 py-[7px] text-[0.84rem] font-semibold text-white hover:border-[#38bdf8] disabled:opacity-50"
           >
             조회
           </button>
@@ -470,8 +613,9 @@
           />
           <button
             type="button"
+            disabled={crudBusy}
             onclick={updateTask}
-            class="cursor-pointer rounded-[6px] border border-[#334155] bg-[#0f172a] px-2.5 py-[7px] text-[0.84rem] font-semibold text-[#f1f5f9] hover:border-[#38bdf8]"
+            class="cursor-pointer rounded-[6px] border border-[#334155] bg-[#0f172a] px-2.5 py-[7px] text-[0.84rem] font-semibold text-[#f1f5f9] hover:border-[#38bdf8] disabled:opacity-50"
           >
             수정 저장
           </button>
@@ -480,8 +624,9 @@
           </label>
           <button
             type="button"
+            disabled={crudBusy}
             onclick={deleteTask}
-            class="cursor-pointer rounded-[6px] border border-[#dc2626] bg-[#991b1b] px-2.5 py-[7px] text-[0.84rem] font-semibold text-white hover:border-[#38bdf8]"
+            class="cursor-pointer rounded-[6px] border border-[#dc2626] bg-[#991b1b] px-2.5 py-[7px] text-[0.84rem] font-semibold text-white hover:border-[#38bdf8] disabled:opacity-50"
           >
             삭제
           </button>
@@ -512,12 +657,13 @@
                 <tr class="border-b border-[#334155]">
                   <td class="whitespace-nowrap px-1.5 py-2">{fmtKst(e.created_at)}</td>
                   <td class="whitespace-nowrap px-1.5 py-2">
-                    <code
-                      class="cursor-pointer underline decoration-dotted hover:text-[#38bdf8]"
+                    <button
+                      type="button"
+                      class="cursor-pointer bg-transparent p-0 font-mono text-inherit underline decoration-dotted hover:text-[#38bdf8]"
                       onclick={() => navigateToTask(e.task_id)}
                     >
                       {e.task_id}
-                    </code>
+                    </button>
                   </td>
                   <td class="whitespace-nowrap px-1.5 py-2 font-bold">{e.market}</td>
                   <td class="whitespace-nowrap px-1.5 py-2 font-bold {e.side === 'bid' ? 'text-[#22c55e]' : 'text-[#ef4444]'}">
@@ -545,7 +691,7 @@
       <section class="rounded-[10px] border border-[#334155] bg-[#1e293b] p-3.5">
         <div class="mb-2.5 flex items-center justify-between text-[0.95rem] font-bold">
           <span>📜 실시간 엔진 로그 (최근 80줄)</span>
-          <a href="/12345" target="_blank" class="text-[0.8rem] font-normal text-[#38bdf8] no-underline">
+          <a href="/12345" target="_blank" rel="noopener noreferrer" class="text-[0.8rem] font-normal text-[#38bdf8] no-underline">
             전체 텍스트 보기 ↗
           </a>
         </div>
