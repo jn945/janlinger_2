@@ -44,6 +44,11 @@ DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 if (DIST_DIR / "assets").exists():
     app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets"), name="assets")
 
+KST_DATE_EXPR = (
+    "date(datetime(replace(substr(COALESCE(sold_at, updated_at, created_at), 1, 19), 'T', ' '), '+9 hours'))"
+)
+DATE_PARAM_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 class TaskUpdateRequest(BaseModel):
     status: str | None = None
     is_active: int | None = None
@@ -272,3 +277,102 @@ def read_logs(
     with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
         buf = deque(f, maxlen=lines)
     return "".join(buf)
+
+@app.get("/api/pnl/daily", response_class=JSONResponse)
+def api_pnl_daily(
+    from_date: str | None = Query(default=None),
+    to_date: str | None = Query(default=None),
+    _: bool = Depends(check_auth),
+):
+    conditions = ["status = 'CLOSED'"]
+    params: list[Any] = []
+
+    if from_date is not None:
+        if not DATE_PARAM_RE.match(from_date):
+            raise HTTPException(status_code=400, detail="from_date must be YYYY-MM-DD")
+        conditions.append(f"{KST_DATE_EXPR} >= ?")
+        params.append(from_date)
+
+    if to_date is not None:
+        if not DATE_PARAM_RE.match(to_date):
+            raise HTTPException(status_code=400, detail="to_date must be YYYY-MM-DD")
+        conditions.append(f"{KST_DATE_EXPR} <= ?")
+        params.append(to_date)
+
+    where_sql = " AND ".join(conditions)
+    rows = query_db(
+        f"""
+        SELECT
+            {KST_DATE_EXPR} AS date,
+            COALESCE(SUM(COALESCE(pnl_krw, 0.0)), 0.0) AS total_pnl_krw,
+            COUNT(*) AS task_count,
+            SUM(CASE WHEN COALESCE(pnl_krw, 0.0) > 0 THEN 1 ELSE 0 END) AS win_count
+        FROM tasks
+        WHERE {where_sql}
+        GROUP BY date
+        ORDER BY date DESC
+        """,
+        tuple(params),
+    )
+
+    days = [
+        {
+            "date": r["date"],
+            "total_pnl_krw": round(float(r.get("total_pnl_krw") or 0.0), 0),
+            "task_count": int(r.get("task_count") or 0),
+            "win_count": int(r.get("win_count") or 0),
+        }
+        for r in rows
+        if r.get("date")
+    ]
+    total_pnl_krw = round(sum(d["total_pnl_krw"] for d in days), 0)
+    return {"total_pnl_krw": total_pnl_krw, "days": days}
+
+
+@app.get("/api/pnl/daily/{date}/tasks", response_class=JSONResponse)
+def api_pnl_daily_tasks(
+    date: str,
+    only_profitable: bool = Query(default=True),
+    _: bool = Depends(check_auth),
+):
+    if not DATE_PARAM_RE.match(date):
+        raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+
+    pnl_filter = " AND COALESCE(pnl_krw, 0.0) > 0" if only_profitable else ""
+    rows = query_db(
+        f"""
+        SELECT
+            task_id,
+            market,
+            buy_price,
+            sell_price,
+            buy_qty AS volume,
+            COALESCE(pnl_krw, 0.0) AS pnl_krw,
+            pnl_pct,
+            sold_at,
+            updated_at
+        FROM tasks
+        WHERE status = 'CLOSED'
+          AND {KST_DATE_EXPR} = ?
+          {pnl_filter}
+        ORDER BY COALESCE(sold_at, updated_at, created_at) DESC
+        """,
+        (date,),
+    )
+
+    tasks = [
+        {
+            "task_id": r["task_id"],
+            "market": r["market"],
+            "buy_price": r.get("buy_price"),
+            "sell_price": r.get("sell_price"),
+            "volume": r.get("volume"),
+            "pnl_krw": round(float(r.get("pnl_krw") or 0.0), 0),
+            "pnl_pct": r.get("pnl_pct"),
+            "sold_at": r.get("sold_at"),
+            "updated_at": r.get("updated_at"),
+        }
+        for r in rows
+    ]
+    total_pnl_krw = round(sum(float(t["pnl_krw"] or 0.0) for t in tasks), 0)
+    return {"date": date, "total_pnl_krw": total_pnl_krw, "tasks": tasks}
