@@ -12,7 +12,7 @@ def _env_bool(name: str, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "t", "yes", "y", "on")
 
 # ================= 트레이딩 설정 =================
-MARKETS = ["KRW-ETH", "KRW-SOL"]
+MARKETS = ["KRW-ETH", "KRW-SOL","KRW-BTC"]
 UNIT = 1                     # 1 = 1분봉, 60 = 1시간봉 (1, 3, 5, 15, 60, 240 가능)
 SIGMA_THRESHOLD = 3.0        # 현재 고정 기준 (±3.0σ) - 추후 Agent 판단값으로 대체 예정
 ORDER_AMOUNT_KRW = 40000.0   # 매수 기본 단위 (10,000원 -> 20,000(26.12.07) -> 40,000(26.12.20))
